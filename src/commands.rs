@@ -407,6 +407,75 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             };
             Ok(failed)
         }
+        Command::Hook {
+            install,
+            print_config,
+        } => {
+            if *print_config {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&crate::activity::hook_config())?
+                );
+            } else if *install {
+                let repo = Repo::open(&start)?;
+                let path = repo.root().join(".claude/settings.local.json");
+                match crate::activity::install_hook(repo.root())? {
+                    crate::activity::Install::AlreadyInstalled => {
+                        println!("Hook already installed in {}", path.display())
+                    }
+                    done => println!(
+                        "Hook {} in {}.\nClaude Code now records every tool call of new sessions in this repository.\nBrowse them with: saw-my-agent activity",
+                        if done == crate::activity::Install::Created {
+                            "installed"
+                        } else {
+                            "added"
+                        },
+                        path.display()
+                    ),
+                }
+            } else {
+                // Called by Claude Code after every tool call: stay silent and never
+                // block or fail the agent. Keep at most 8 MiB, but read to the end:
+                // closing stdin early would hand the writing agent a broken pipe.
+                use std::io::Read;
+                let mut payload = Vec::new();
+                let mut stdin = std::io::stdin().lock();
+                let _ = (&mut stdin).take(8 * 1024 * 1024).read_to_end(&mut payload);
+                let _ = std::io::copy(&mut stdin, &mut std::io::sink());
+                let _ = crate::activity::record_hook(&payload, &start);
+            }
+            Ok(0)
+        }
+        Command::Activity {
+            session,
+            text,
+            expand,
+        } => {
+            let repo = Repo::open(&start)?;
+            let mut sessions = crate::activity::discover(&repo)?;
+            if let Some(q) = session {
+                let q = q.to_lowercase();
+                sessions.retain(|s| s.label.to_lowercase().contains(&q));
+            }
+            if cli.json {
+                print_json(&sessions, cli.json_envelope)?;
+            } else if !*text
+                && style::on(Stream::Out)
+                && std::io::IsTerminal::is_terminal(&std::io::stdin())
+            {
+                crate::tui::run(sessions)?;
+            } else if sessions.is_empty() {
+                println!(
+                    "No recorded activity yet.\nInteractive Claude Code sessions: saw-my-agent hook --install\nRaces record it automatically."
+                );
+            } else {
+                print!(
+                    "{}",
+                    crate::activity::render_text(&sessions, *expand, style::on(Stream::Out))
+                );
+            }
+            Ok(0)
+        }
         Command::Guard { command, timeout } => {
             let repo = Repo::open(&start)?;
             let _lock = Lock::acquire(repo.saw_dir())?;

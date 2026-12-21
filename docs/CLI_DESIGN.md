@@ -155,3 +155,16 @@ From `Error::exit_code` (`src/error.rs`) and process outcomes (`src/process.rs`)
 ## Future TUI
 
 Ratatui viewer for `log` and `compare` is a post-MVP idea; not justified until the data model is stable.
+
+### activity
+- Syntax: `saw-my-agent activity [<session>] [--text [--expand]]`.
+- Reads `.git/saw/activity/*.jsonl` (hook sessions) and `.git/saw/runs/<id>/<n>/activity.jsonl` (race attempts), newest first. `<session>` filters by label (`hook <claude-session-id>`, `race <run>/<n>`), case-insensitive substring.
+- On an interactive terminal: a browser with expandable rows. Keys: Up/Down or j/k, PageUp/PageDown, g/G, Enter/Space toggle, Right/l expand, Left/h collapse, `e`/`c` expand/collapse all, `/` filter (tool, target or input text), `m` MCP only, `f` failed only, `q`/Esc/Ctrl-C quit. Otherwise (piped, `--text`) an outline; `--expand` adds each call's full input.
+- `--json`: array of sessions with their entries. Unknown outcomes are `ok: null`, shown as `?`.
+- Control characters in tool inputs are escaped before display.
+
+### hook
+- Syntax: `saw-my-agent hook` (called by Claude Code, JSON on stdin), `hook --install`, `hook --print-config`.
+- Called with no flags it records `PostToolUse` / `PostToolUseFailure` events (tool name, input, duration, error text) and ignores everything else. It prints nothing, always exits 0, keeps at most 8 MiB of the payload (and reads the rest so the agent never gets a broken pipe), never takes the repository lock, and never stores the tool's response.
+- `--install` merges the hook into `<repo>/.claude/settings.local.json`, keeping other settings; it refuses (exit 1, file untouched) if that file is not valid JSON. Requires `saw-my-agent` on `PATH` for Claude Code.
+- Entry format (one JSON object per line): `{v, ts_ms, tool, input, ok, duration_ms, error, subagent}`. Inputs over 16 KiB keep a 2 KiB preview with `_truncated: true`.

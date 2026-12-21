@@ -72,7 +72,7 @@ fn tool_version(program: &str) -> crate::Result<String> {
 
 const TEMP_PREFIX: &str = "tmp-index-";
 
-fn is_link(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_link(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

@@ -94,4 +94,4 @@ MVP does not restore conversations. An attempt's conversation lives in the agent
 
 ## Privacy and redaction
 
-Events store only the kind and sequence number: no tool names, inputs, outputs, text, or system/init payload (it lists local skills and absolute paths, observed in E1). Agent stderr is discarded. There is no `--keep-raw` option and no redaction pass, because nothing sensitive from the stream is persisted besides the validated `session_id`.
+Events store only the kind and sequence number: no tool names, inputs, outputs, text, or system/init payload (it lists local skills and absolute paths, observed in E1). Agent stderr is discarded. Separate activity logs can contain secrets. Real race attempts write `<attempt>/activity.jsonl`; Claude hooks append to `.git/saw/activity/<session>.jsonl`. Each JSON line records version, timestamp, tool, input, optional outcome, duration and error, and a subagent flag. Inputs over 16 KiB retain a 2 KiB preview. Inputs and failure messages are not redacted. Treat logs and exported activity as private.

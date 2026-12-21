@@ -72,9 +72,23 @@ impl Error {
 /// Maximum bytes of external diagnostic text (e.g. git stderr) kept in errors.
 pub const MAX_DIAGNOSTIC_BYTES: usize = 4 * 1024;
 
+/// Invisible characters that change how surrounding text is displayed or
+/// hide it: bidirectional overrides and isolates (which can make a command
+/// read differently than it runs), zero-width characters and the BOM.
+fn is_invisible_format(c: char) -> bool {
+    matches!(c,
+        '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{2069}'
+        | '\u{feff}')
+}
+
 /// Makes untrusted text safe to print to a terminal: control characters other
-/// than `\n` and `\t` (ESC, CR, BEL, C1 controls...) become `\u{..}` escapes so
-/// escape sequences cannot be injected, and output is capped at `max` bytes.
+/// than `\n` and `\t` (ESC, CR, BEL, C1 controls...) and invisible formatting
+/// characters become `\u{..}` escapes so escape sequences cannot be injected
+/// and text cannot be visually reordered or hidden. Output is capped at `max`
+/// bytes.
 pub fn sanitize_diagnostic(text: &str, max: usize) -> String {
     let mut out = String::new();
     for c in text.chars() {
@@ -82,7 +96,7 @@ pub fn sanitize_diagnostic(text: &str, max: usize) -> String {
             out.push_str("... [truncated]");
             break;
         }
-        if c.is_control() && c != '\n' && c != '\t' {
+        if (c.is_control() && c != '\n' && c != '\t') || is_invisible_format(c) {
             out.push_str(&c.escape_unicode().to_string());
         } else {
             out.push(c);
@@ -139,6 +153,17 @@ mod tests {
         assert!(s.contains("\n\tline"));
         assert!(!s.chars().any(|c| c.is_control() && c != '\n' && c != '\t'));
         assert!(s.contains("\\u{1b}[31mred"));
+        let spoof = sanitize_diagnostic("rm \u{202e}txt.exe a\u{200b}b \u{2066}c\u{feff}", 100);
+        for esc in ["\\u{202e}", "\\u{200b}", "\\u{2066}", "\\u{feff}"] {
+            assert!(spoof.contains(esc), "{esc} not escaped in {spoof:?}");
+        }
+        assert!(!spoof.chars().any(is_invisible_format), "{spoof:?}");
+        let plain = "caf\u{e9} \u{4e2d}\u{6587} \u{1f600}";
+        assert_eq!(
+            sanitize_diagnostic(plain, 100),
+            plain,
+            "ordinary text is unchanged"
+        );
         let long = sanitize_diagnostic(&"é".repeat(10_000), MAX_DIAGNOSTIC_BYTES);
         assert!(long.len() <= MAX_DIAGNOSTIC_BYTES + 32);
         assert!(long.ends_with("[truncated]"));

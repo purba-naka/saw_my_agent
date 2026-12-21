@@ -96,6 +96,8 @@ Notes:
 | `doctor [--fix]` | Check Git, the repository, interrupted runs and the integrity of stored snapshots and runs |
 | `snapshot [-m msg]` | Capture the working tree, including untracked files, as Git objects |
 | `log [-n N] [--runs]` | List snapshots or race runs, newest first |
+| `activity [session] [--text [--expand]]` | Browse every tool call agents made (interactive; `--text` for plain output) |
+| `hook [--install \| --print-config]` | Record Claude Code tool calls (called by Claude Code); set the hook up |
 | `show [--patch]` | What the last guard session changed (add `--patch` for the content) |
 | `show <id>` / `diff <a> [<b>]` | Inspect a snapshot or compare two |
 | `restore <id> [--apply]` | Make the working tree match a snapshot (dry run by default) |
@@ -107,6 +109,20 @@ Notes:
 | `clean [--runs] [--older-than 30d] [--apply]` | Remove finished race worktrees or run records (dry run by default) |
 
 Agent specs: `claude[:model]`, `maki[:model]`, and the built-in `mock:pass` / `mock:fail` used by the test suite. Run `saw-my-agent <command> --help` for every option.
+
+## See what the agent did
+
+`saw-my-agent activity` opens an interactive browser of every tool call an agent made: the tool (MCP tools show their server), the full input, whether it succeeded, how long it took, and subagent calls. Rows open and close like a drop-down.
+
+```sh
+saw-my-agent hook --install     # once per repository: record interactive Claude Code sessions
+saw-my-agent activity           # browse (Enter opens, / filters, m = MCP only, f = failed only, q quits)
+saw-my-agent activity --text --expand   # the same as plain text, e.g. for a pager or a file
+```
+
+- **Races** record their attempts automatically (read from the agent's stream). **Interactive sessions** (`claude`, `guard -- claude`) are recorded through a Claude Code hook; `hook --install` adds it to `.claude/settings.local.json` (your personal, not-shared project settings) and keeps your other settings. Use `hook --print-config` to add it by hand.
+- Stored under `.git/saw/`: `activity/<session>.jsonl` and `runs/<id>/<n>/activity.jsonl`. **The full tool input is kept** (a command line, file content being written, up to 16 KiB per call), so it can contain secrets. Tool *output* and conversation text are never stored. Files are capped at 16 MiB. `clean --runs` removes a run's activity; delete `.git/saw/activity/` to erase hook sessions.
+- The hook is silent, never blocks or fails the agent, and does not take the repository lock, so it works while `guard` is running.
 
 ## Terminal output
 
@@ -139,7 +155,7 @@ In a terminal, `log`, `doctor` and race reports are shown as aligned tables, wit
 
 **Processes**
 - Agents, setup and check commands run in a Windows Job Object or a Unix process group. Timeouts and Ctrl-C stop the whole tree, including commands an agent or its subagents started.
-- Raw agent output and prompts are not stored. Only event kinds, counts, tokens, cost and a validated session id are kept.
+- Raw agent output, prompts and conversation text are not stored. The run record keeps event kinds, counts, tokens, cost and a validated session id. The activity log (above) additionally keeps tool inputs.
 - On Windows, `--setup`/`--check` ignore look-alike files in the worktree (such as `node.cmd` or `test.js`). Use an explicit path like `.\scripts\check.cmd` to run a repository script.
 
 **Cleanup**

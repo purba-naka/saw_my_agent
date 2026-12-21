@@ -123,6 +123,26 @@ pub enum Command {
         #[arg(long)]
         runs: bool,
     },
+    /// Browse what agents did: every tool call with its input, expandable.
+    Activity {
+        /// Show only this session (label or part of it, e.g. a Claude session id or `run/n`).
+        session: Option<String>,
+        /// Print an outline instead of opening the interactive browser.
+        #[arg(long)]
+        text: bool,
+        /// With --text, include the full input of every call.
+        #[arg(long, requires = "text")]
+        expand: bool,
+    },
+    /// Called by Claude Code after each tool call (record it); or set that up.
+    Hook {
+        /// Add the hook to .claude/settings.local.json in this repository.
+        #[arg(long, conflicts_with = "print_config")]
+        install: bool,
+        /// Print the Claude Code settings that enable the hook.
+        #[arg(long)]
+        print_config: bool,
+    },
     /// Snapshot, run a command in place, snapshot again, and summarize changes.
     Guard {
         #[arg(long,value_parser=clap::value_parser!(u64).range(1..))]

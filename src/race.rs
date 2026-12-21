@@ -30,7 +30,7 @@ struct Attempt {
     duration_ms: u64,
     metrics: Metrics,
 }
-fn valid_run_id(id: &str) -> bool {
+pub(crate) fn valid_run_id(id: &str) -> bool {
     id.strip_prefix('r')
         .is_some_and(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit()))
 }

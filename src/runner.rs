@@ -1,3 +1,4 @@
+use crate::activity::{self, Recorder};
 use crate::{
     Error, Result,
     process::{Managed, Outcome},
@@ -133,8 +134,17 @@ pub fn run(
     let mut child = Managed::spawn(&mut cmd)?;
     let stdout = child.stdout()?;
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    // Activity is an extra; failing to open its file must not fail the run.
+    let recorder = activity::Writer::create_new(&events.with_file_name("activity.jsonl"))
+        .ok()
+        .map(Recorder::new);
     std::thread::spawn(move || {
-        let _ = tx.send(parse(BufReader::new(stdout), file));
+        let mut recorder = recorder;
+        let result = parse_with(BufReader::new(stdout), file, recorder.as_mut());
+        if let Some(r) = recorder.as_mut() {
+            r.finish();
+        }
+        let _ = tx.send(result);
     });
     let outcome = child.wait(Some(limit))?;
     finish(outcome, rx, Duration::from_secs(2))
@@ -166,7 +176,15 @@ fn model_usage_sum(result: &Value, key: &str) -> Option<u64> {
     models.values().map(|m| m[key].as_u64()).sum()
 }
 
-fn parse(mut reader: impl BufRead, mut log: impl Write) -> Result<Metrics> {
+fn parse(reader: impl BufRead, log: impl Write) -> Result<Metrics> {
+    parse_with(reader, log, None)
+}
+
+fn parse_with(
+    mut reader: impl BufRead,
+    mut log: impl Write,
+    mut activity: Option<&mut Recorder>,
+) -> Result<Metrics> {
     let mut m = Metrics::default();
     const MAX_LINE: usize = 1024 * 1024;
     const MAX_EVENTS: usize = 100_000;
@@ -249,6 +267,21 @@ fn parse(mut reader: impl BufRead, mut log: impl Write) -> Result<Metrics> {
                             && matches!(block["name"].as_str(), Some("Agent" | "Task"))
                         {
                             subagents += 1;
+                        }
+                        if let Some(rec) = activity.as_mut() {
+                            match block["type"].as_str() {
+                                Some("tool_use") => rec.tool_use(
+                                    block["id"].as_str().unwrap_or(""),
+                                    block["name"].as_str().unwrap_or("unknown"),
+                                    &block["input"],
+                                    !top_level,
+                                ),
+                                Some("tool_result") => rec.tool_result(
+                                    block["tool_use_id"].as_str().unwrap_or(""),
+                                    block["is_error"] == true,
+                                ),
+                                _ => {}
+                            }
                         }
                         let kind = match block["type"].as_str() {
                             Some("tool_use") => "tool_call",
@@ -363,6 +396,45 @@ mod tests {
 
         let m = parse(&b"{\"type\":\"assistant\"}\n"[..], Vec::new()).unwrap();
         assert_eq!(m.subagents, None, "no result event: unknown, not 0");
+    }
+
+    #[test]
+    fn tool_calls_are_recorded_with_input_but_not_output() {
+        let stream = concat!(
+            r#"{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"npm test"}}]}}"#,
+            "\n",
+            r#"{"type":"user","parent_tool_use_id":null,"message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":false,"content":"SECRET-OUTPUT"}]}}"#,
+            "\n",
+            r#"{"type":"assistant","parent_tool_use_id":"t9","message":{"content":[{"type":"tool_use","id":"t2","name":"mcp__github__get_issue","input":{"n":7}}]}}"#,
+            "\n",
+            r#"{"type":"user","parent_tool_use_id":"t9","message":{"content":[{"type":"tool_result","tool_use_id":"t2","is_error":true,"content":"boom"}]}}"#,
+            "\n",
+            r#"{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"t3","name":"Edit","input":{"file_path":"a.js"}}]}}"#,
+            "\n",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("activity.jsonl");
+        let mut rec = Recorder::new(activity::Writer::create_new(&path).unwrap());
+        let m = parse_with(stream.as_bytes(), Vec::new(), Some(&mut rec)).unwrap();
+        rec.finish();
+        assert_eq!(m.dropped_events, 0);
+        let (entries, bad) = activity::load(&path).unwrap();
+        assert_eq!(bad, 0);
+        let got: Vec<_> = entries
+            .iter()
+            .map(|e| (e.tool.as_str(), e.ok, e.subagent))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("Bash", Some(true), false),
+                ("mcp__github__get_issue", Some(false), true),
+                ("Edit", None, false)
+            ]
+        );
+        assert_eq!(entries[0].input["command"], "npm test");
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("SECRET-OUTPUT") && !raw.contains("boom"));
     }
 
     #[test]

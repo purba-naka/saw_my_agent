@@ -1092,3 +1092,155 @@ fn race_rejects_permission_mode_that_looks_like_a_flag() {
     );
     let _ = run(t.path(), &["clean", "--apply", "--older-than", "0"]);
 }
+
+fn run_with_stdin(dir: &Path, args: &[&str], input: &[u8]) -> Output {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_saw-my-agent"))
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CEILING_DIRECTORIES", dir.parent().unwrap())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn hook_install_adds_the_claude_hook_and_keeps_other_settings() {
+    let t = TempRepo::new();
+    t.write("a", "1");
+    t.commit_all("base");
+    let out = run(t.path(), &["hook", "--print-config"]);
+    assert!(out.status.success());
+    let v: Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(
+        v["hooks"]["PostToolUse"][0]["hooks"][0]["command"],
+        "saw-my-agent hook"
+    );
+
+    t.write(".claude/settings.local.json", "{\"model\":\"haiku\"}");
+    let out = run(t.path(), &["hook", "--install"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&t.read(".claude/settings.local.json")).unwrap();
+    assert_eq!(v["model"], "haiku");
+    assert!(v["hooks"]["PostToolUseFailure"].is_array());
+    assert!(stdout(&run(t.path(), &["hook", "--install"])).contains("already installed"));
+
+    t.write(".claude/settings.local.json", "{broken");
+    let out = run(t.path(), &["hook", "--install"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(t.read(".claude/settings.local.json"), b"{broken");
+}
+
+#[test]
+fn hook_records_tool_calls_silently_even_while_guard_holds_the_lock() {
+    let t = TempRepo::new();
+    t.write("a", "1");
+    t.commit_all("base");
+    assert!(run(t.path(), &["init"]).status.success());
+    let _held = saw_my_agent::lock::Lock::acquire(&t.file(".git/saw")).unwrap();
+    let payload = br#"{"session_id":"s-1","hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"npm test"},"tool_response":{"stdout":"TOP-SECRET-OUTPUT"},"duration_ms":12}"#;
+    let out = run_with_stdin(t.path(), &["hook"], payload);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        out.stdout.is_empty() && out.stderr.is_empty(),
+        "hook must be silent"
+    );
+    let failed = br#"{"session_id":"s-1","hook_event_name":"PostToolUseFailure","tool_name":"mcp__github__get_issue","tool_input":{"n":7},"error":"not found"}"#;
+    assert_eq!(
+        run_with_stdin(t.path(), &["hook"], failed).status.code(),
+        Some(0)
+    );
+    for garbage in [&b"not json"[..], b"", b"{\"session_id\":\"../x\"}"] {
+        let out = run_with_stdin(t.path(), &["hook"], garbage);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "a broken payload must never fail the agent"
+        );
+        assert!(out.stdout.is_empty());
+    }
+    let raw = String::from_utf8(t.read(".git/saw/activity/s-1.jsonl")).unwrap();
+    assert!(!raw.contains("TOP-SECRET-OUTPUT"));
+    assert_eq!(raw.lines().count(), 2);
+    drop(_held);
+
+    let text = stdout(&run(t.path(), &["activity", "--text"]));
+    assert!(
+        text.contains("hook s-1") && text.contains("2 call(s)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Bash  npm test") && text.contains("1 failed"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("\"n\": 7"),
+        "inputs hidden unless --expand: {text}"
+    );
+    let full = stdout(&run(t.path(), &["activity", "--text", "--expand"]));
+    assert!(
+        full.contains("\"n\": 7") && full.contains("error: not found"),
+        "{full}"
+    );
+    assert!(
+        stdout(&run(t.path(), &["activity", "--text", "nope"])).contains("No recorded activity")
+    );
+    let j: Value =
+        serde_json::from_str(&stdout(&run(t.path(), &["--json", "activity", "s-1"]))).unwrap();
+    assert_eq!(j[0]["entries"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn activity_without_data_explains_how_to_start() {
+    let t = TempRepo::new();
+    t.write("a", "1");
+    t.commit_all("base");
+    let out = run(t.path(), &["activity"]);
+    assert!(out.status.success());
+    assert!(stdout(&out).contains("hook --install"));
+}
+
+#[test]
+fn hook_reads_oversized_payloads_to_the_end_and_still_records_them() {
+    let t = TempRepo::new();
+    t.write("a", "1");
+    t.commit_all("base");
+    let payload = format!(
+        r#"{{"session_id":"big","hook_event_name":"PostToolUse","tool_name":"Write","tool_input":{{"content":"{}"}}}}"#,
+        "x".repeat(5 * 1024 * 1024)
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_saw-my-agent"))
+        .arg("hook")
+        .current_dir(t.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    let mut stdin = child.stdin.take().unwrap();
+    // A reader that quits early would make this write fail with a broken pipe.
+    stdin
+        .write_all(payload.as_bytes())
+        .expect("hook must read the whole payload");
+    drop(stdin);
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    let raw = String::from_utf8(t.read(".git/saw/activity/big.jsonl")).unwrap();
+    assert!(
+        raw.contains("\"_truncated\":true"),
+        "stored with a preview only"
+    );
+    assert!(
+        raw.len() < 8 * 1024,
+        "stored line stays small: {}",
+        raw.len()
+    );
+}

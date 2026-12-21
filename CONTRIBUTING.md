@@ -8,4 +8,4 @@ The project is experimental. The crate builds and is tested on Windows and Linux
 4. Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test -- --test-threads=1` before opening a pull request. See `docs/TESTING.md` for the tests that need a restricted `PATH`.
 5. Update the relevant doc if behavior changes, and add an ADR under `docs/adr/` for architecture-level decisions.
 
-The project keeps to Git subprocesses, synchronous Rust and no database; changes that add async runtimes, `git2`/`gix`, SQLite or a TUI will be declined for now.
+The project keeps to Git subprocesses, synchronous Rust and no database; changes that add async runtimes, `git2`/`gix` or SQLite will be declined for now. The only TUI is the activity browser (`ratatui`).

@@ -13,7 +13,7 @@ Status: draft v1, updated to match the current source. Simplest design that sati
 | Metadata storage | JSON files under `.git/saw/` | Inspectable, no schema migrations, atomic via write-temp+rename | Need cross-run queries at scale |
 | Event storage | `events.jsonl` per run (append-only) | Matches agent output, crash-tolerant | Same as above |
 | Full vs incremental | Git handles it (content-addressed) | n/a | n/a |
-| Local API / TUI / PyO3 | Not in MVP | No requirement yet | After M7 |
+| Terminal UI | Ratatui for `activity` only | Inspect recorded calls | Text fallback |
 | Agent protocol | Subprocess + stream-json over stdout | Only mechanism verified (E1) | ACP/JSON-RPC adapter when needed |
 | Process control | `process::Managed` for every child (git, agents, setup/check, guard, doctor probes) | One place for timeouts, cancellation and tree termination | n/a |
 
@@ -150,12 +150,12 @@ Rationale: nothing is written into the user's working tree. Everything is under 
 
 ## Critical invariants
 
-1. Never modify the user's index, HEAD, branches, stash, or working tree except via `restore --apply` or `guard` (observed only) and `adopt` (creates a branch only).
+1. Never modify the user's index, HEAD, branches, stash, or working tree except via `restore --apply` or `guard` (observed only) and `adopt` (creates a branch only). Explicit `hook --install` updates `.claude/settings.local.json`.
 2. Snapshots use a temporary index (`GIT_INDEX_FILE`), always removed, and fixed author/committer env so user git config is not required. File content is read through `cap-std` handles and written with `git fast-import` blob batches (at most 1024 files / 4 MiB per batch); large files use `hash-object`.
 3. Every destructive path takes a safety snapshot first and prints its id.
 4. Store writes are atomic: write temp file, fsync, rename. `events.jsonl` is append-only and tolerant of a truncated last line.
 5. Unknown values are represented as `None`/`unknown`, never as zero.
-6. Only one `saw-my-agent` mutating command per repo at a time (OS file lock on `.git/saw/lock`, released when the process exits).
+6. Only one `saw-my-agent` mutating command per repo at a time (OS file lock on `.git/saw/lock`, released when the process exits). Runtime hooks append activity without this lock so they can run during `guard`.
 7. No raw agent output is persisted (there is no `--keep-raw` option yet); agent stderr is discarded.
 8. Git diagnostics in errors are sanitized (control characters escaped) and capped at 4 KiB.
 
