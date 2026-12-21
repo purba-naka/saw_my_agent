@@ -130,9 +130,13 @@ pub enum Command {
         /// Print an outline instead of opening the interactive browser.
         #[arg(long)]
         text: bool,
-        /// With --text, include the full input of every call.
+        /// With --text, include the full input of every call (and, with
+        /// --changes, each changed file's patch).
         #[arg(long, requires = "text")]
         expand: bool,
+        /// Include each session's file changes in --text or --json output.
+        #[arg(long, conflicts_with_all = ["storage", "prune_days", "recover_prune"])]
+        changes: bool,
         /// Report hook log and quarantine sizes.
         #[arg(long,conflicts_with_all=["prune_days","recover_prune","session","text"])]
         storage: bool,

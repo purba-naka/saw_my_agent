@@ -4,8 +4,8 @@
 //! (read event -> `App::handle_key` -> draw) so the logic is testable with
 //! `TestBackend` and no real terminal.
 
-use std::cell::Cell;
-use std::collections::HashSet;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Stdout};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,8 +25,12 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{List, ListItem, ListState, Paragraph, Scrollbar, ScrollbarState};
 use ratatui::{Frame, Terminal};
 
-use crate::activity::{Entry, Session, describe, is_mcp, mcp_server};
+use crate::activity::{Entry, Session, Source, describe, is_mcp, mcp_server};
+use crate::changes::{self, ChangeSet};
+use crate::diff::Change;
 use crate::error::{Error, Result, sanitize_diagnostic};
+use crate::snapshot::Snapshot;
+use crate::store::Repo;
 use crate::timefmt::utc;
 
 const HELP: &str = " ↑↓ Move   Enter/Click Details   Tab Filter   / Search   q quit   e/c Expand/Collapse   m MCP   f Failed";
@@ -42,7 +46,18 @@ pub enum RowKind {
     Session,
     Entry,
     Detail,
+    /// Header of one change set (a guard or race attempt).
+    Changes,
+    /// One changed file.
+    File,
+    /// A patch line, or a note under a change set (`file == NOTE_ROW`).
+    Patch,
 }
+
+/// `Row::file` of a note line that belongs to the whole change set.
+const NOTE_ROW: usize = usize::MAX;
+/// Patch lines shown inline per file; the rest is in `--text --changes --expand`.
+const MAX_PATCH_ROWS: usize = 2000;
 
 /// One visible line of the flattened tree.
 #[derive(Debug, Clone)]
@@ -51,6 +66,9 @@ pub struct Row {
     pub session: usize,
     /// Index into the session's entries (unused for session rows).
     pub entry: usize,
+    /// Change set and file index for `Changes`, `File` and `Patch` rows.
+    pub set: usize,
+    pub file: usize,
     pub line: Line<'static>,
 }
 
@@ -72,6 +90,16 @@ pub struct App {
     body: Cell<Rect>,
     root: std::path::PathBuf,
     stale: bool,
+    /// Opened change sets and files, keyed by session label so they survive
+    /// sessions moving in the list.
+    open_sets: HashSet<(String, usize)>,
+    open_files: HashSet<(String, usize, usize)>,
+    /// Git results are computed on demand from `draw` (which takes `&self`)
+    /// and cached: finished snapshots never change.
+    change_cache: RefCell<HashMap<String, Vec<ChangeSet>>>,
+    patch_cache: RefCell<HashMap<(String, String, String), String>>,
+    snapshots: RefCell<Option<Vec<Snapshot>>>,
+    repo: Option<Repo>,
     // Set by `draw` (which takes &self): pane width for wrapping and scroll offset.
     width: Cell<usize>,
     offset: Cell<usize>,
@@ -184,7 +212,44 @@ fn duration(e: &Entry) -> Option<u64> {
     (now.as_millis() as u64).checked_sub(e.ts_ms)
 }
 
-fn columns(width: usize, row: Option<(&Entry, bool)>, root: &std::path::Path) -> Line<'static> {
+/// Which visible call launched each visible subagent call: hook records link
+/// through the Agent call's `launched_agent`, race streams through
+/// `parent_call`. Unlinked calls are absent and stay flat.
+fn link_children(entries: &[Entry], vis: &[usize]) -> HashMap<usize, usize> {
+    let mut by_agent = HashMap::new();
+    let mut by_call = HashMap::new();
+    for &i in vis {
+        let e = &entries[i];
+        if matches!(e.tool.as_str(), "Agent" | "Task") {
+            if let Some(agent) = &e.launched_agent {
+                by_agent.insert(agent.as_str(), i);
+            }
+            if let Some(call) = &e.call_id {
+                by_call.insert(call.as_str(), i);
+            }
+        }
+    }
+    let mut parents = HashMap::new();
+    for &i in vis {
+        let e = &entries[i];
+        let parent = e
+            .agent_id
+            .as_deref()
+            .and_then(|a| by_agent.get(a))
+            .or_else(|| e.parent_call.as_deref().and_then(|c| by_call.get(c)));
+        if let Some(&p) = parent.filter(|&&p| p != i) {
+            parents.insert(i, p);
+        }
+    }
+    parents
+}
+
+fn columns(
+    width: usize,
+    row: Option<(&Entry, bool)>,
+    root: &std::path::Path,
+    prefix: &str,
+) -> Line<'static> {
     let mut cells = Vec::new();
     let wide = width >= 72;
     let tool_width = if width >= 110 {
@@ -251,14 +316,16 @@ fn columns(width: usize, row: Option<(&Entry, bool)>, root: &std::path::Path) ->
                 desc
             }
         };
+        let target = if e.launch.as_deref() == Some("async_launched") {
+            format!("background · {target}")
+        } else {
+            target
+        };
         values = vec![
             (if open { " ▾" } else { " ▸" }.into(), Color::LightCyan),
             (clock(e.ts_ms), Color::Gray),
             (status.into(), color),
-            (
-                format!("{}{}", if e.subagent { "↳ " } else { "" }, clean(tool)),
-                tool_color,
-            ),
+            (format!("{prefix}{}", clean(tool)), tool_color),
             (clean(&target).replace('\n', " "), Color::White),
             (duration(e).map_or("—".into(), fmt_duration), Color::Gray),
         ];
@@ -302,11 +369,22 @@ fn detail_lines(e: &Entry, width: usize) -> Vec<String> {
         ),
         format!("time: {}", utc(e.ts_ms / 1000)),
         format!("subagent: {}", subagent_label(e)),
+        e.launched_agent.as_ref().map_or_else(String::new, |id| {
+            format!(
+                "launched: subagent {}{}",
+                id.chars().take(8).collect::<String>(),
+                if e.launch.as_deref() == Some("async_launched") {
+                    " (background)"
+                } else {
+                    ""
+                }
+            )
+        }),
     ];
     if let Some(err) = &e.error {
         head.push(format!("error: {}", clean(err)));
     }
-    for l in head {
+    for l in head.into_iter().filter(|l| !l.is_empty()) {
         wrap(&l, width, &mut out);
     }
     if e.input.get("_truncated").is_some() {
@@ -357,6 +435,12 @@ impl App {
             body: Cell::default(),
             root: Default::default(),
             stale: false,
+            open_sets: HashSet::new(),
+            open_files: HashSet::new(),
+            change_cache: RefCell::default(),
+            patch_cache: RefCell::default(),
+            snapshots: RefCell::default(),
+            repo: None,
             width: Cell::new(80),
             offset: Cell::new(0),
         }
@@ -457,40 +541,266 @@ impl App {
                 kind: RowKind::Session,
                 session: si,
                 entry: 0,
+                set: 0,
+                file: 0,
                 line: Line::from(spans),
             });
             if !open {
                 continue;
             }
+            if !self.filters_active() {
+                self.push_changes(si, width, &mut rows);
+            }
+            let parents = link_children(&s.entries, &vis);
             for &ei in &vis {
-                let e = &s.entries[ei];
-
-                rows.push(Row {
-                    kind: RowKind::Entry,
-                    session: si,
-                    entry: ei,
-                    line: columns(
-                        width,
-                        Some((e, self.open_entries.contains(&(si, ei)))),
-                        &self.root,
-                    ),
-                });
-                if self.open_entries.contains(&(si, ei)) {
-                    for l in detail_lines(e, width.saturating_sub(10)) {
-                        rows.push(Row {
-                            kind: RowKind::Detail,
-                            session: si,
-                            entry: ei,
-                            line: Line::from(vec![
-                                Span::styled("    │  ", Style::default().fg(Color::Cyan)),
-                                Span::styled(l, Style::default().fg(Color::Gray)),
-                            ]),
-                        });
-                    }
+                if !parents.contains_key(&ei) {
+                    let flat = if s.entries[ei].subagent { "↳ " } else { "" };
+                    self.push_entry(si, ei, flat, &vis, &parents, &mut rows);
                 }
             }
         }
         rows
+    }
+
+    /// One call, its detail lines, then the subagent calls it launched,
+    /// drawn as a tree under it.
+    fn push_entry(
+        &self,
+        si: usize,
+        ei: usize,
+        prefix: &str,
+        vis: &[usize],
+        parents: &HashMap<usize, usize>,
+        rows: &mut Vec<Row>,
+    ) {
+        let width = self.width.get();
+        let e = &self.sessions[si].entries[ei];
+        let open = self.open_entries.contains(&(si, ei));
+        let row = |kind, line| Row {
+            kind,
+            session: si,
+            entry: ei,
+            set: 0,
+            file: 0,
+            line,
+        };
+        rows.push(row(
+            RowKind::Entry,
+            columns(width, Some((e, open)), &self.root, prefix),
+        ));
+        if open {
+            for l in detail_lines(e, width.saturating_sub(10)) {
+                rows.push(row(
+                    RowKind::Detail,
+                    Line::from(vec![
+                        Span::styled("    │  ", Style::default().fg(Color::Cyan)),
+                        Span::styled(l, Style::default().fg(Color::Gray)),
+                    ]),
+                ));
+            }
+        }
+        // Children sit two columns deeper than their parent; the depth is
+        // bounded by the prefix so malformed links cannot recurse forever.
+        let indent = prefix.replace(['├', '└', '↳'], " ");
+        if indent.chars().count() > 16 {
+            return;
+        }
+        let children: Vec<usize> = vis
+            .iter()
+            .copied()
+            .filter(|c| parents.get(c) == Some(&ei))
+            .collect();
+        for (n, &child) in children.iter().enumerate() {
+            let branch = if n + 1 == children.len() {
+                "└ "
+            } else {
+                "├ "
+            };
+            self.push_entry(si, child, &format!("{indent}{branch}"), vis, parents, rows);
+        }
+    }
+
+    fn sets_for(&self, si: usize) -> Vec<ChangeSet> {
+        let s = &self.sessions[si];
+        if let Some(sets) = self.change_cache.borrow().get(&s.label) {
+            return sets.clone();
+        }
+        let Some(repo) = &self.repo else {
+            return Vec::new();
+        };
+        let needs_snapshots = s.source == Source::Guard
+            || (s.source == Source::Hook && !changes::guard_ids(s).is_empty());
+        if needs_snapshots && self.snapshots.borrow().is_none() {
+            *self.snapshots.borrow_mut() = Some(crate::snapshot::list(repo).unwrap_or_default());
+        }
+        let sets = {
+            let snapshots = self.snapshots.borrow();
+            changes::for_session(repo, s, snapshots.as_deref().unwrap_or_default())
+        };
+        self.change_cache
+            .borrow_mut()
+            .insert(s.label.clone(), sets.clone());
+        sets
+    }
+
+    fn patch_for(&self, set: &ChangeSet, change: &Change) -> String {
+        let key = (
+            set.from.clone().unwrap_or_default(),
+            set.to.clone().unwrap_or_default(),
+            change.path.clone(),
+        );
+        if let Some(text) = self.patch_cache.borrow().get(&key) {
+            return text.clone();
+        }
+        let text = match &self.repo {
+            Some(repo) => changes::file_patch(repo, set, change)
+                .unwrap_or_else(|e| sanitize_diagnostic(&e.to_string(), 400)),
+            None => "Patch unavailable: no repository.".into(),
+        };
+        self.patch_cache.borrow_mut().insert(key, text.clone());
+        text
+    }
+
+    fn push_changes(&self, si: usize, width: usize, rows: &mut Vec<Row>) {
+        let label = &self.sessions[si].label;
+        let row = |kind, set, file, line| Row {
+            kind,
+            session: si,
+            entry: 0,
+            set,
+            file,
+            line,
+        };
+        let cyan = Style::default().fg(Color::LightCyan);
+        for (k, set) in self.sets_for(si).iter().enumerate() {
+            let open = self.open_sets.contains(&(label.clone(), k));
+            let origin = Span::styled(format!("  {}", clean(&set.origin)), dim());
+            let line = match &set.changes {
+                Some(list) if !list.is_empty() => {
+                    let c = crate::diff::counts(list);
+                    Line::from(vec![
+                        Span::styled(
+                            format!("  {} Changes", if open { "▾" } else { "▸" }),
+                            cyan.add_modifier(Modifier::BOLD),
+                        ),
+                        Span::raw(format!(
+                            "  {} file{}",
+                            list.len(),
+                            if list.len() == 1 { "" } else { "s" }
+                        )),
+                        Span::styled(format!("  +{}", c.added), Style::default().fg(Color::Green)),
+                        Span::styled(
+                            format!(" ~{}", c.modified),
+                            Style::default().fg(Color::Yellow),
+                        ),
+                        Span::styled(
+                            format!(" -{}", c.deleted),
+                            Style::default().fg(Color::LightRed),
+                        ),
+                        origin,
+                    ])
+                }
+                Some(_) => Line::from(vec![
+                    Span::styled("  · Changes", cyan),
+                    Span::raw("  no files changed"),
+                    origin,
+                ]),
+                None => Line::from(vec![
+                    Span::styled("  · Changes", cyan),
+                    Span::styled(
+                        format!("  {}", clean(set.note.as_deref().unwrap_or("not known"))),
+                        Style::default().fg(Color::Yellow),
+                    ),
+                ]),
+            };
+            rows.push(row(RowKind::Changes, k, 0, line));
+            let (true, Some(list)) = (open, &set.changes) else {
+                continue;
+            };
+            if set.origin.starts_with("guard ") {
+                rows.push(row(
+                    RowKind::Patch,
+                    k,
+                    NOTE_ROW,
+                    Line::from(Span::styled(
+                        "      Whole working tree during the guarded command, not only the agent's edits.",
+                        dim(),
+                    )),
+                ));
+            }
+            for (f, change) in list.iter().enumerate() {
+                let shown = self.open_files.contains(&(label.clone(), k, f));
+                let letter = change.letter();
+                let color = match letter {
+                    'A' => Color::Green,
+                    'D' => Color::LightRed,
+                    _ => Color::Yellow,
+                };
+                rows.push(row(
+                    RowKind::File,
+                    k,
+                    f,
+                    Line::from(vec![
+                        Span::styled(format!("    {} ", if shown { "▾" } else { "▸" }), cyan),
+                        Span::styled(
+                            letter.to_string(),
+                            Style::default().fg(color).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::raw(format!("  {}", clean(&change.path))),
+                    ]),
+                ));
+                if !shown {
+                    continue;
+                }
+                let patch = self.patch_for(set, change);
+                let total = patch.lines().count();
+                for text in patch.lines().take(MAX_PATCH_ROWS) {
+                    let style = match changes::patch_line_color(text) {
+                        Some(crate::style::GREEN) => Style::default().fg(Color::Green),
+                        Some(crate::style::RED) => Style::default().fg(Color::LightRed),
+                        Some(crate::style::CYAN) => Style::default().fg(Color::Cyan),
+                        Some(_) => Style::default().add_modifier(Modifier::BOLD),
+                        None => Style::default().fg(Color::Gray),
+                    };
+                    let shown_text = fit(text, width.saturating_sub(10));
+                    rows.push(row(
+                        RowKind::Patch,
+                        k,
+                        f,
+                        Line::from(vec![
+                            Span::styled("      │ ", Style::default().fg(Color::Cyan)),
+                            Span::styled(shown_text.trim_end().to_owned(), style),
+                        ]),
+                    ));
+                }
+                if total > MAX_PATCH_ROWS {
+                    rows.push(row(
+                        RowKind::Patch,
+                        k,
+                        f,
+                        Line::from(Span::styled(
+                            format!(
+                                "      … {} more lines: saw-my-agent activity \"{}\" --text --changes --expand",
+                                total - MAX_PATCH_ROWS,
+                                clean(label)
+                            ),
+                            Style::default().fg(Color::Yellow),
+                        )),
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Moves the selection to the first row matching `want`, if any.
+    fn select_where(&mut self, want: impl Fn(&Row) -> bool) {
+        if let Some(i) = self.rows().iter().position(want) {
+            self.selected = i;
+        }
+    }
+
+    fn label(&self, si: usize) -> String {
+        self.sessions[si].label.clone()
     }
 
     fn clamp(&mut self) {
@@ -548,8 +858,49 @@ impl App {
                     self.select_key(RowKind::Entry, r.session, r.entry);
                 }
             }
+            RowKind::Changes => {
+                let known = self
+                    .sets_for(r.session)
+                    .get(r.set)
+                    .and_then(|s| s.changes.as_ref())
+                    .is_some_and(|c| !c.is_empty());
+                let k = (self.label(r.session), r.set);
+                if known && !self.open_sets.insert(k.clone()) && !expand_only {
+                    self.open_sets.remove(&k);
+                }
+            }
+            RowKind::File => {
+                let k = (self.label(r.session), r.set, r.file);
+                if !self.open_files.insert(k.clone()) && !expand_only {
+                    self.open_files.remove(&k);
+                }
+            }
+            RowKind::Patch => {
+                if !expand_only {
+                    self.close_patch(&r);
+                }
+            }
         }
         self.clamp();
+    }
+
+    /// Closes the file (or, for a note, the change set) a patch row belongs to.
+    fn close_patch(&mut self, r: &Row) {
+        let label = self.label(r.session);
+        if r.file == NOTE_ROW {
+            self.open_sets.remove(&(label, r.set));
+            self.select_where(|x| {
+                x.kind == RowKind::Changes && x.session == r.session && x.set == r.set
+            });
+        } else {
+            self.open_files.remove(&(label, r.set, r.file));
+            self.select_where(|x| {
+                x.kind == RowKind::File
+                    && x.session == r.session
+                    && x.set == r.set
+                    && x.file == r.file
+            });
+        }
     }
 
     fn collapse(&mut self) {
@@ -567,6 +918,22 @@ impl App {
                 self.open_entries.remove(&(r.session, r.entry));
                 self.select_key(RowKind::Entry, r.session, r.entry);
             }
+            RowKind::Changes => {
+                if !self.open_sets.remove(&(self.label(r.session), r.set)) {
+                    self.select_key(RowKind::Session, r.session, 0);
+                }
+            }
+            RowKind::File => {
+                if !self
+                    .open_files
+                    .remove(&(self.label(r.session), r.set, r.file))
+                {
+                    self.select_where(|x| {
+                        x.kind == RowKind::Changes && x.session == r.session && x.set == r.set
+                    });
+                }
+            }
+            RowKind::Patch => self.close_patch(&r),
         }
         self.clamp();
     }
@@ -632,6 +999,8 @@ impl App {
             KeyCode::Char('c') => {
                 self.open_sessions.clear();
                 self.open_entries.clear();
+                self.open_sets.clear();
+                self.open_files.clear();
             }
             KeyCode::Char('/') => self.filtering = true,
             KeyCode::Char('m') => {
@@ -681,11 +1050,17 @@ impl App {
     fn refresh(&mut self, next: Result<Vec<Session>>) {
         self.stale = next.is_err();
         let Ok(next) = next else { return };
+        // Before the equality check: a guard can finish while its hook
+        // session stays unchanged.
+        self.forget_changing_sets(&next);
         if next == self.sessions {
             return;
         }
         let rows = self.rows();
         let selected = rows.get(self.selected);
+        let change_anchor = selected
+            .filter(|r| matches!(r.kind, RowKind::Changes | RowKind::File | RowKind::Patch))
+            .map(|r| (r.kind, self.label(r.session), r.set, r.file));
         let detail_offset = rows[..self.selected.min(rows.len())]
             .iter()
             .rev()
@@ -756,6 +1131,39 @@ impl App {
         } else {
             self.clamp();
         }
+        if let Some((kind, label, set, file)) = change_anchor {
+            let found = self.rows().iter().position(|x| {
+                x.kind == kind
+                    && self.sessions[x.session].label == label
+                    && x.set == set
+                    && (kind == RowKind::Changes || x.file == file)
+            });
+            if let Some(i) = found {
+                self.selected = i;
+            }
+        }
+    }
+
+    /// Drops cached change sets that may still change: a guard or race that
+    /// was unfinished, or a hook session that started a new guard.
+    fn forget_changing_sets(&self, next: &[Session]) {
+        let still_open = |c: &ChangeSet| c.note.as_deref() == Some(changes::STILL_RUNNING);
+        self.change_cache.borrow_mut().retain(|label, sets| {
+            let Some(new) = next.iter().find(|s| &s.label == label) else {
+                return false;
+            };
+            let old = self.sessions.iter().find(|s| &s.label == label);
+            let origins: Vec<String> = changes::guard_ids(new)
+                .into_iter()
+                .map(|id| format!("guard {id}"))
+                .collect();
+            let same_guards = new.source != Source::Hook
+                || origins.is_empty()
+                || sets.iter().map(|c| &c.origin).eq(origins.iter());
+            let unknown = sets.iter().any(|c| c.changes.is_none());
+            same_guards && !sets.iter().any(still_open) && !(unknown && old != Some(new))
+        });
+        *self.snapshots.borrow_mut() = None;
     }
 
     fn header(&self) -> Line<'static> {
@@ -836,7 +1244,7 @@ impl App {
         frame.render_widget(Paragraph::new(self.header()), head);
         frame.render_widget(Paragraph::new(self.filters()), filters);
         frame.render_widget(
-            Paragraph::new(columns(self.width.get(), None, &self.root)).style(
+            Paragraph::new(columns(self.width.get(), None, &self.root, "")).style(
                 Style::default()
                     .bg(Color::Rgb(27, 43, 60))
                     .add_modifier(Modifier::BOLD),
@@ -953,11 +1361,12 @@ fn event_loop(
 
 pub fn run(
     sessions: Vec<Session>,
-    root: &std::path::Path,
+    repo: &Repo,
     reload: impl Fn() -> Result<Vec<Session>>,
 ) -> Result<()> {
     let mut app = App::new(sessions);
-    app.root = root.to_owned();
+    app.root = repo.root().to_owned();
+    app.repo = Some(repo.clone());
     with_terminal_hook(restore_terminal, || {
         let _guard =
             TerminalGuard::enter().map_err(|e| Error::io("starting the terminal UI", e))?;
@@ -1044,6 +1453,7 @@ mod tests {
             agent_id: None,
             agent_type: None,
             guard_id: None,
+            ..Entry::default()
         }
     }
 
@@ -1272,7 +1682,7 @@ mod tests {
             Some(true),
         );
         for w in [40, 60, 72, 110] {
-            let row = columns(w, Some((&e, false)), std::path::Path::new(""));
+            let row = columns(w, Some((&e, false)), std::path::Path::new(""), "");
             assert_eq!(row.width(), w);
             assert!(!row.to_string().contains("first"));
         }
@@ -1316,12 +1726,212 @@ mod tests {
             head.contains("1 subagent") && head.contains("ended after 2m12s"),
             "{head}"
         );
-        let row = columns(
-            120,
-            Some((&app.sessions[0].entries[0], false)),
-            std::path::Path::new(""),
+        assert!(texts(&app).iter().any(|r| r.contains("↳ Read")));
+    }
+
+    fn change(path: &str, status: crate::diff::Status) -> Change {
+        Change {
+            status,
+            path: path.into(),
+            old_mode: "100644".into(),
+            new_mode: "100644".into(),
+            old_oid: "1".repeat(40),
+            new_oid: "2".repeat(40),
+        }
+    }
+
+    fn known_set(origin: &str) -> ChangeSet {
+        use crate::diff::Status;
+        ChangeSet {
+            origin: origin.into(),
+            from: Some("a".repeat(40)),
+            to: Some("b".repeat(40)),
+            before: Some("c".repeat(40)),
+            changes: Some(vec![
+                change("src/new.rs", Status::Added),
+                change("old.rs", Status::Modified),
+            ]),
+            note: None,
+        }
+    }
+
+    fn with_changes(sets: Vec<ChangeSet>) -> App {
+        let app = App::new(fixture());
+        let label = app.sessions[0].label.clone();
+        app.change_cache.borrow_mut().insert(label, sets);
+        app.patch_cache.borrow_mut().insert(
+            ("a".repeat(40), "b".repeat(40), "src/new.rs".into()),
+            "diff --git a/src/new.rs b/src/new.rs\n@@ -0,0 +1 @@\n+hello\n".into(),
         );
-        assert!(row.to_string().contains("↳ Read"));
+        app
+    }
+
+    #[test]
+    fn changes_open_to_files_and_patches() {
+        let mut app = with_changes(vec![known_set("guard g1")]);
+        let t = texts(&app);
+        assert!(
+            t[1].contains("Changes") && t[1].contains("2 files"),
+            "{t:?}"
+        );
+        assert!(
+            t[1].contains("+1 ~1 -0") && t[1].contains("guard g1"),
+            "{t:?}"
+        );
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Enter));
+        let t = texts(&app);
+        assert!(
+            t[2].contains("Whole working tree"),
+            "guard scope is stated: {t:?}"
+        );
+        assert!(
+            t[3].contains("A  src/new.rs") && t[4].contains("M  old.rs"),
+            "{t:?}"
+        );
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Enter));
+        let rows = app.rows();
+        let patch: Vec<_> = rows
+            .iter()
+            .filter(|r| r.kind == RowKind::Patch && r.file == 0)
+            .collect();
+        assert_eq!(patch.len(), 3);
+        assert!(patch[2].text().contains("+hello"));
+        assert_eq!(patch[2].line.spans[1].style.fg, Some(Color::Green));
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Left));
+        assert_eq!(
+            app.current().unwrap().kind,
+            RowKind::File,
+            "Left on a patch returns to its file"
+        );
+        assert!(
+            !app.rows()
+                .iter()
+                .any(|r| r.kind == RowKind::Patch && r.file == 0)
+        );
+        app.handle_key(key(KeyCode::Char('c')));
+        assert!(app.open_sets.is_empty() && app.open_files.is_empty());
+    }
+
+    #[test]
+    fn unknown_changes_explain_why_and_filters_hide_them() {
+        let unknown = ChangeSet {
+            origin: "none".into(),
+            from: None,
+            to: None,
+            before: None,
+            changes: None,
+            note: Some("Not recorded: this session did not run under `saw-my-agent guard`.".into()),
+        };
+        let mut app = with_changes(vec![unknown]);
+        let before = app.rows().len();
+        assert!(texts(&app)[1].contains("Not recorded"));
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.rows().len(), before, "nothing to open");
+        app.handle_key(key(KeyCode::Char('m')));
+        assert!(!app.rows().iter().any(|r| r.kind == RowKind::Changes));
+    }
+
+    #[test]
+    fn refresh_keeps_open_changes_and_forgets_running_guards() {
+        let mut app = with_changes(vec![known_set("guard g1")]);
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Down));
+        let mut next = fixture();
+        next.reverse();
+        app.refresh(Ok(next));
+        let r = app.current().unwrap();
+        assert_eq!(
+            (r.kind, r.file),
+            (RowKind::File, 0),
+            "selection follows the file"
+        );
+        assert!(app.rows().iter().any(|r| r.kind == RowKind::File));
+
+        let label = app.sessions[r.session].label.clone();
+        let mut running = known_set("guard g1");
+        running.changes = None;
+        running.note = Some(changes::STILL_RUNNING.into());
+        app.change_cache
+            .borrow_mut()
+            .insert(label.clone(), vec![running]);
+        app.refresh(Ok(app.sessions.clone()));
+        assert!(
+            !app.change_cache.borrow().contains_key(&label),
+            "recomputed once the guard ends"
+        );
+    }
+
+    #[test]
+    fn subagent_calls_nest_under_the_agent_call_that_launched_them() {
+        let call = |tool: &str, id: &str| Entry {
+            tool: tool.into(),
+            call_id: Some(id.into()),
+            ok: Some(true),
+            ts_ms: 1_700_000_000_000,
+            input: serde_json::json!({}),
+            ..Entry::default()
+        };
+        let sub = |tool: &str, id: &str, agent: &str| Entry {
+            agent_id: Some(agent.into()),
+            subagent: true,
+            ..call(tool, id)
+        };
+        let launcher = |id: &str, agent: &str, how: &str| Entry {
+            launched_agent: Some(agent.into()),
+            launch: Some(how.into()),
+            ..call("Agent", id)
+        };
+        let race_child = Entry {
+            parent_call: Some("c9".into()),
+            subagent: true,
+            ..call("Edit", "c10")
+        };
+        let mut sessions = fixture();
+        sessions[0].entries = vec![
+            launcher("c1", "a1", "completed"),
+            launcher("c2", "a2", "async_launched"),
+            sub("Read", "c3", "a1"),
+            sub("Glob", "c4", "a2"),
+            sub("Grep", "c5", "a3"),
+            sub("Write", "c6", "a1"),
+            call("Agent", "c9"),
+            race_child,
+        ];
+        let app = App::new(sessions);
+        let t: Vec<String> = texts(&app)
+            .iter()
+            .filter(|l| l.contains('│'))
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        let tool = |i: usize| t[i].split('│').nth(3).unwrap().trim().to_owned();
+        let shown: Vec<String> = (0..t.len()).map(tool).collect();
+        assert_eq!(
+            shown,
+            [
+                "Agent",
+                "├ Read",
+                "└ Write",
+                "Agent",
+                "└ Glob",
+                "↳ Grep",
+                "Agent",
+                "└ Edit"
+            ],
+            "{t:?}"
+        );
+        assert!(t[3].contains("background"), "{t:?}");
+        let detail = detail_lines(&app.sessions[0].entries[1], 80);
+        assert!(
+            detail.contains(&"launched: subagent a2 (background)".to_string()),
+            "{detail:?}"
+        );
     }
 
     #[test]

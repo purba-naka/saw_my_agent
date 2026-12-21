@@ -12,7 +12,7 @@ Guidance for AI coding agents working on `saw_my_agent`. These are project conve
 ## Architecture boundaries
 
 - Single Cargo package (lib + bin). The mock agent is built into `src/runner.rs` (`mock:pass` / `mock:fail` specs); there is no `tools/` directory. Binary `saw-my-agent` stays thin; logic lives in the library.
-- Modules (`src/lib.rs`): `activity`, `style`, `tui`, `cli`, `commands`, `diff`, `doctor`, `error`, `git`, `guard`, `lock`, `process`, `race`, `restore`, `runner`, `snapshot`, `store`, `timefmt`, `workspace`. Only `git` builds git commands. Only `runner` spawns agents and setup/check commands. All child processes go through `process::Managed`.
+- Modules (`src/lib.rs`): `activity`, `changes`, `retention`, `style`, `tui`, `cli`, `commands`, `diff`, `doctor`, `error`, `git`, `guard`, `lock`, `process`, `race`, `restore`, `runner`, `snapshot`, `store`, `timefmt`, `workspace`. Only `git` builds git commands. Only `runner` spawns agents and setup/check commands. All child processes go through `process::Managed`.
 - Synchronous code; threads and channels for concurrency.
 
 ## Safety rules (hard)

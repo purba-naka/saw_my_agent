@@ -1197,6 +1197,148 @@ fn hook_routing_ignores_other_repos_partial_local_and_pending_recovery() {
 }
 
 #[test]
+fn guard_runs_without_hooks_are_listed_once_with_their_changes() {
+    let t = TempRepo::new();
+    t.write("a", "1");
+    t.commit_all("base");
+    let exe = env!("CARGO_BIN_EXE_saw-my-agent");
+    let out = run(
+        t.path(),
+        &[
+            "guard",
+            "--",
+            "git",
+            "config",
+            "--file=made.txt",
+            "a.b",
+            "c",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let payload = br#"{"session_id":"hooked","hook_event_name":"PostToolUse","tool_name":"Read","tool_use_id":"c1","tool_input":{}}"#;
+    let out = run_with_stdin(t.path(), &["guard", "--", exe, "hook"], payload);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let sessions: Value =
+        serde_json::from_slice(&run(t.path(), &["--json", "activity"]).stdout).unwrap();
+    let labels: Vec<&str> = sessions
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(labels.len(), 2, "{labels:?}");
+    assert!(labels.contains(&"hook hooked"));
+    let guard = sessions
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["source"] == "guard")
+        .unwrap();
+    assert_eq!(guard["entries"].as_array().unwrap().len(), 0);
+    assert!(guard["label"].as_str().unwrap().starts_with("guard g"));
+    let text = stdout(&run(t.path(), &["activity", "--text", "guard"]));
+    assert!(
+        text.contains("guard g") && !text.contains("hooked"),
+        "{text}"
+    );
+    assert!(!text.contains("made.txt"), "no Git work without --changes");
+
+    let text = stdout(&run(
+        t.path(),
+        &["activity", "--text", "--changes", "guard"],
+    ));
+    assert!(
+        text.contains("A  made.txt") && text.contains("Undo (preview first)"),
+        "{text}"
+    );
+    assert!(!text.contains("b = c"), "patches only with --expand");
+    let text = stdout(&run(
+        t.path(),
+        &["activity", "--text", "--changes", "--expand", "guard"],
+    ));
+    assert!(text.contains("+\tb = c"), "{text}");
+    let hooked = stdout(&run(
+        t.path(),
+        &["activity", "--text", "--changes", "hooked"],
+    ));
+    assert!(
+        hooked.contains("Changes (guard g") && hooked.contains("0 file(s)"),
+        "{hooked}"
+    );
+
+    let json: Value =
+        serde_json::from_slice(&run(t.path(), &["--json", "activity", "--changes"]).stdout)
+            .unwrap();
+    let guard = json
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["source"] == "guard")
+        .unwrap();
+    assert_eq!(guard["changes"][0]["changes"][0]["path"], "made.txt");
+    assert!(guard["changes"][0]["note"].is_null());
+    let plain: Value =
+        serde_json::from_slice(&run(t.path(), &["--json", "activity"]).stdout).unwrap();
+    assert!(
+        plain[0].get("changes").is_none(),
+        "JSON shape unchanged without --changes"
+    );
+}
+
+#[test]
+fn agent_calls_keep_only_the_launched_agent_id_and_status() {
+    let t = TempRepo::new();
+    let send = |v: Value| {
+        let out = run_with_stdin(t.path(), &["hook"], v.to_string().as_bytes());
+        assert!(out.status.success() && out.stdout.is_empty() && out.stderr.is_empty());
+    };
+    let agent = |event: &str, response: Value| serde_json::json!({"session_id":"tree","hook_event_name":event,"tool_name":"Agent","tool_use_id":"toolu_a","tool_input":{"description":"look","prompt":"PRIVATE-PROMPT"},"tool_response":response});
+    t.write(".git/saw/recording-mode", "metadata");
+    send(agent("PreToolUse", Value::Null));
+    send(
+        serde_json::json!({"session_id":"tree","hook_event_name":"SubagentStart","agent_id":"a46bf4c5e4edcc","agent_type":"general-purpose"}),
+    );
+    send(
+        serde_json::json!({"session_id":"tree","hook_event_name":"PostToolUse","tool_name":"Read","tool_use_id":"toolu_r","agent_id":"a46bf4c5e4edcc","agent_type":"general-purpose","tool_input":{"file_path":"x"},"tool_response":"PRIVATE-FILE"}),
+    );
+    send(agent(
+        "PostToolUse",
+        serde_json::json!({"status":"completed","agentId":"a46bf4c5e4edcc","content":[{"type":"text","text":"PRIVATE-OUTPUT"}],"totalTokens":12,"resolvedModel":"m"}),
+    ));
+    let raw = String::from_utf8(t.read(".git/saw/activity/tree.jsonl")).unwrap();
+    assert!(!raw.contains("PRIVATE"), "{raw}");
+    let s: Value =
+        serde_json::from_slice(&run(t.path(), &["--json", "activity", "tree"]).stdout).unwrap();
+    let calls = s[0]["entries"].as_array().unwrap();
+    let launcher = calls.iter().find(|c| c["tool"] == "Agent").unwrap();
+    assert_eq!(launcher["launched_agent"], "a46bf4c5e4edcc");
+    assert_eq!(launcher["launch"], "completed");
+    assert!(launcher["input"].is_null(), "metadata mode keeps no input");
+    let text = stdout(&run(t.path(), &["activity", "--text", "tree"]));
+    assert!(text.contains("→ subagent a46bf4c5"), "{text}");
+
+    send(agent(
+        "PostToolUse",
+        serde_json::json!({"status":"weird","agentId":"../../x"}),
+    ));
+    let raw = String::from_utf8(t.read(".git/saw/activity/tree.jsonl")).unwrap();
+    let last: Value = serde_json::from_str(raw.lines().last().unwrap()).unwrap();
+    assert!(
+        last.get("launched_agent").is_none() && last.get("launch").is_none(),
+        "{last}"
+    );
+}
+
+#[test]
 fn lifecycle_fixture_pairs_calls_and_preserves_legacy_records() {
     let t = TempRepo::new();
     let send = |line: &str| {

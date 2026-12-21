@@ -103,7 +103,13 @@ fn regular_file(path: &Path) -> Option<File> {
     File::open(path).ok()
 }
 
-fn active_guard(repo: &Repo, id: &str) -> Option<String> {
+fn object_id(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Reads and validates one manifest. Anything unexpected is `None`, never a
+/// guess: wrong ID, links, oversize files or malformed object IDs.
+fn read_manifest(repo: &Repo, id: &str) -> Option<Manifest> {
     let dir = guard_dir(repo, id).ok()?;
     check_dir(&dir).ok()?;
     let file = regular_file(&dir.join("guard.json"))?;
@@ -113,11 +119,51 @@ fn active_guard(repo: &Repo, id: &str) -> Option<String> {
         return None;
     }
     let manifest: Manifest = serde_json::from_slice(&data).ok()?;
-    if manifest.guard_id != id
-        || manifest.after.is_some()
-        || !matches!(manifest.before.len(), 40 | 64)
-        || !manifest.before.bytes().all(|b| b.is_ascii_hexdigit())
-    {
+    let after_ok = manifest.after.as_deref().is_none_or(object_id);
+    (manifest.guard_id == id && object_id(&manifest.before) && after_ok).then_some(manifest)
+}
+
+/// What a guard recorded: its before snapshot and, once it finished, its
+/// after snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct GuardRecord {
+    pub guard_id: String,
+    pub before: String,
+    pub after: Option<String>,
+}
+
+pub fn guard_record(repo: &Repo, id: &str) -> Option<GuardRecord> {
+    read_manifest(repo, id).map(|m| GuardRecord {
+        guard_id: m.guard_id,
+        before: m.before,
+        after: m.after,
+    })
+}
+
+/// IDs of every guard directory with a valid name, oldest first. Readability
+/// of each manifest is checked separately by `guard_record`.
+pub fn guard_ids(repo: &Repo) -> Vec<String> {
+    let guards = repo.saw_dir().join("guards");
+    if check_dir(repo.saw_dir()).is_err() || check_dir(&guards).is_err() {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(&guards) else {
+        return Vec::new();
+    };
+    let mut ids: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|id| guard_dir(repo, id).is_ok())
+        .collect();
+    // `g<nanoseconds>`: numeric order is creation order.
+    ids.sort_by_key(|id| id[1..].parse::<u128>().unwrap_or(0));
+    ids
+}
+
+fn active_guard(repo: &Repo, id: &str) -> Option<String> {
+    let dir = guard_dir(repo, id).ok()?;
+    let manifest = read_manifest(repo, id)?;
+    if manifest.after.is_some() {
         return None;
     }
     // Shared probes never block one another, even on an abandoned manifest.
@@ -126,6 +172,11 @@ fn active_guard(repo: &Repo, id: &str) -> Option<String> {
         Err(TryLockError::WouldBlock) => Some(manifest.guard_id),
         _ => None,
     }
+}
+
+/// True while the guard's command is still running (its lock is held).
+pub(crate) fn is_running(repo: &Repo, id: &str) -> bool {
+    active_guard(repo, id).is_some()
 }
 
 pub(crate) fn current_guard_id(repo: &Repo) -> Option<String> {

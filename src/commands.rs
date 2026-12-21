@@ -497,6 +497,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             session,
             text,
             expand,
+            changes,
             storage,
             prune_days,
             apply,
@@ -517,17 +518,57 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             }
             let reload = || crate::activity::discover_matching(&repo, session.as_deref());
             let sessions = reload()?;
-            if cli.json {
-                print_json(&sessions, cli.json_envelope)?;
-            } else if !*text
+            let interactive = !cli.json
+                && !*text
                 && style::on(Stream::Out)
-                && std::io::IsTerminal::is_terminal(&std::io::stdin())
-            {
-                crate::tui::run(sessions, repo.root(), reload)?;
+                && std::io::IsTerminal::is_terminal(&std::io::stdin());
+            // Change sets cost Git calls, so they are only computed on request.
+            let change_sets = if *changes && !interactive {
+                let snapshots = snapshot::list(&repo)?;
+                sessions
+                    .iter()
+                    .map(|s| crate::changes::for_session(&repo, s, &snapshots))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if cli.json && *changes {
+                #[derive(serde::Serialize)]
+                struct WithChanges<'a> {
+                    #[serde(flatten)]
+                    session: &'a crate::activity::Session,
+                    changes: &'a [crate::changes::ChangeSet],
+                }
+                let out: Vec<WithChanges> = sessions
+                    .iter()
+                    .zip(&change_sets)
+                    .map(|(session, changes)| WithChanges { session, changes })
+                    .collect();
+                print_json(&out, cli.json_envelope)?;
+            } else if cli.json {
+                print_json(&sessions, cli.json_envelope)?;
+            } else if interactive {
+                crate::tui::run(sessions, &repo, reload)?;
             } else if sessions.is_empty() {
                 println!(
                     "No recorded activity yet.\nInteractive Claude Code sessions: saw-my-agent hook --install\nRaces record it automatically."
                 );
+            } else if *changes {
+                let colour = style::on(Stream::Out);
+                for (session, sets) in sessions.iter().zip(&change_sets) {
+                    print!(
+                        "{}",
+                        crate::activity::render_text(
+                            std::slice::from_ref(session),
+                            *expand,
+                            colour
+                        )
+                    );
+                    print!(
+                        "{}",
+                        crate::changes::render_text(&repo, sets, *expand, colour)
+                    );
+                }
             } else {
                 print!(
                     "{}",

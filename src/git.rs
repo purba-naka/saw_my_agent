@@ -273,6 +273,30 @@ impl Git {
         self.run(&["diff", "--no-ext-diff", "--no-textconv", "--no-color", a, b])
     }
 
+    /// Unified diff of one path between two trees. The pathspec is literal,
+    /// so names containing `*`, `:` or a leading `-` are never interpreted.
+    pub fn diff_patch_path(&self, a: &str, b: &str, path: &str) -> Result<String> {
+        let spec = format!(":(literal){path}");
+        self.run(&[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            a,
+            b,
+            "--",
+            &spec,
+        ])
+    }
+
+    /// Size in bytes of a stored object.
+    pub fn object_size(&self, oid: &str) -> Result<u64> {
+        let out = self.run(&["cat-file", "-s", oid])?;
+        out.trim()
+            .parse()
+            .map_err(|_| Error::Operational("unexpected object size output".into()))
+    }
+
     /// Object id of the empty tree for this repository's hash algorithm.
     pub fn empty_tree(&self) -> Result<String> {
         Ok(self

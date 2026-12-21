@@ -12,7 +12,7 @@ pub enum Status {
     TypeChanged,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Change {
     pub status: Status,
     pub path: String,

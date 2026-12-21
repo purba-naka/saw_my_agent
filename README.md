@@ -96,7 +96,7 @@ Notes:
 | `doctor [--fix]` | Check Git, the repository, interrupted runs and the integrity of stored snapshots and runs |
 | `snapshot [-m msg]` | Capture the working tree, including untracked files, as Git objects |
 | `log [-n N] [--runs]` | List snapshots or race runs, newest first |
-| `activity [session] [--text [--expand]]` | Browse every tool call agents made (interactive; `--text` for plain output) |
+| `activity [session] [--text [--expand]] [--changes]` | Browse every tool call agents made and the files each session changed (interactive; `--text` for plain output) |
 | `activity --storage \| --prune-days N [--apply --expected T] \| --recover-prune` | Hook log sizes; preview or quarantine old closed sessions; roll back an interrupted quarantine |
 | `hook [--install \| --uninstall [--apply] \| --status \| --print-config] [--global]` | Record Claude Code activity (called by Claude Code); install, check or remove the hook per repository or for all repositories |
 | `show [--patch]` | What the last guard session changed (add `--patch` for the content) |
@@ -113,12 +113,15 @@ Agent specs: `claude[:model]`, `maki[:model]`, and the built-in `mock:pass` / `m
 
 ## See what the agent did
 
-`saw-my-agent activity` opens an interactive browser of every tool call an agent made: the tool (MCP tools show their server), the full input, whether it succeeded, how long it took, and subagent calls. Rows open and close like a drop-down.
+`saw-my-agent activity` opens an interactive browser of every tool call an agent made: the tool (MCP tools show their server), the full input, whether it succeeded, how long it took, and subagent calls nested under the Agent call that launched them. Rows open and close like a drop-down.
+
+Run the agent under `guard` and each session also shows what changed: a `Changes` row lists the files, and Enter on a file shows its diff. These are the working tree's changes while the guarded command ran (your own edits included). Sessions that did not run under `guard` say so instead of guessing. `guard` runs without the hook (for example `guard -- codex`) appear as their own sessions.
 
 ```sh
 saw-my-agent hook --install     # once per repository: record interactive Claude Code sessions
 saw-my-agent activity           # browse (Enter opens, / filters, m = MCP only, f = failed only, q quits)
 saw-my-agent activity --text --expand   # the same as plain text, e.g. for a pager or a file
+saw-my-agent activity --text --changes --expand <session>   # calls, changed files and their patches
 ```
 
 - **Races** record their attempts automatically (read from the agent's stream). **Interactive sessions** (`claude`, `guard -- claude`) are recorded through a Claude Code hook; `hook --install` adds it to `.claude/settings.local.json` (your personal, not-shared project settings) and keeps your other settings. Use `hook --print-config` to add it by hand. Preview removal with `saw-my-agent hook --uninstall`, then add `--apply` to remove the standard local hooks. Existing settings are backed up before replacement; keep the backup private.

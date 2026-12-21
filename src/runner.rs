@@ -394,7 +394,7 @@ fn parse_with(
                                     block["id"].as_str().unwrap_or(""),
                                     block["name"].as_str().unwrap_or("unknown"),
                                     &block["input"],
-                                    !top_level,
+                                    v["parent_tool_use_id"].as_str().filter(|_| !top_level),
                                 ),
                                 Some("tool_result") => rec.tool_result(
                                     block["tool_use_id"].as_str().unwrap_or(""),
@@ -553,6 +553,12 @@ mod tests {
             ]
         );
         assert_eq!(entries[0].input["command"], "npm test");
+        assert_eq!(
+            entries[1].parent_call.as_deref(),
+            Some("t9"),
+            "race subagent link"
+        );
+        assert_eq!(entries[0].parent_call, None);
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(!raw.contains("SECRET-OUTPUT") && !raw.contains("boom"));
         let private = dir.path().join("private.jsonl");

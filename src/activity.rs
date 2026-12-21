@@ -26,7 +26,7 @@ const MAX_PENDING: usize = 10_000;
 const MARKER_RESERVE: u64 = 64 * 1024;
 const READ_LIMIT: u64 = MAX_FILE_BYTES + MARKER_RESERVE;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Entry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
@@ -39,6 +39,17 @@ pub struct Entry {
     pub agent_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard_id: Option<String>,
+    /// Agent calls only: the subagent run this call launched
+    /// (`tool_response.agentId`, equal to that subagent's `agent_id`, E22).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launched_agent: Option<String>,
+    /// Agent calls only: `completed` or `async_launched` (background).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<String>,
+    /// Race streams only: the Agent call a subagent call belongs to
+    /// (`parent_tool_use_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_call: Option<String>,
     pub v: u32,
     pub ts_ms: u64,
     pub tool: String,
@@ -257,7 +268,9 @@ impl Recorder {
         Some(recorder)
     }
 
-    pub fn tool_use(&mut self, id: &str, name: &str, input: &Value, subagent: bool) {
+    /// `parent` is the stream's `parent_tool_use_id`: `Some` for subagent calls.
+    pub fn tool_use(&mut self, id: &str, name: &str, input: &Value, parent: Option<&str>) {
+        let subagent = parent.is_some();
         if self.pending.len() >= MAX_PENDING || id.is_empty() {
             self.writer.dropped += 1;
             return;
@@ -276,6 +289,8 @@ impl Recorder {
             duration_ms: None,
             error: None,
             subagent,
+            parent_call: parent.and_then(identifier),
+            ..Entry::default()
         };
         if self.pending.contains_key(id) {
             return;
@@ -346,12 +361,12 @@ fn identifier(id: &str) -> Option<String> {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Lifecycle {
     v: u32,
-    event: String,
+    pub event: String,
     session_id: String,
-    ts_ms: u64,
-    agent_id: Option<String>,
-    agent_type: Option<String>,
-    guard_id: Option<String>,
+    pub ts_ms: u64,
+    pub agent_id: Option<String>,
+    pub agent_type: Option<String>,
+    pub guard_id: Option<String>,
 }
 
 pub fn record_hook(payload: &[u8], start: &Path) -> Result<()> {
@@ -454,6 +469,8 @@ pub fn record_scoped_hook(payload: &[u8], start: &Path, global: bool) -> Result<
             _ if v["is_interrupt"] == true => "interrupted",
             _ => "failed",
         };
+        let launched = (event == "PostToolUse" && matches!(tool, "Agent" | "Task"))
+            .then(|| &v["tool_response"]);
         let entry = Entry {
             v: 2,
             ts_ms: lifecycle.ts_ms,
@@ -471,6 +488,16 @@ pub fn record_scoped_hook(payload: &[u8], start: &Path, global: bool) -> Result<
             agent_id: lifecycle.agent_id.clone(),
             agent_type: lifecycle.agent_type.clone(),
             guard_id: lifecycle.guard_id.clone(),
+            // Only these two identifiers are read from `tool_response`
+            // (ADR 0008); the subagent's output is never stored.
+            launched_agent: launched
+                .and_then(|r| r["agentId"].as_str())
+                .and_then(identifier),
+            launch: launched
+                .and_then(|r| r["status"].as_str())
+                .filter(|s| matches!(*s, "completed" | "async_launched"))
+                .map(str::to_owned),
+            parent_call: None,
         };
         let mut record = serde_json::to_value(entry)?;
         record["event"] = json!(event);
@@ -497,6 +524,8 @@ pub enum Source {
     Hook,
     /// A `race` attempt, read from the agent's stream.
     Race,
+    /// A `guard` run with no hook records: only its file changes are known.
+    Guard,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -542,7 +571,10 @@ fn read_log(path: &Path, session: Option<&str>, limit: u64) -> Result<Log> {
     let mut log = Log::default();
     let mut calls = HashMap::new();
     let mut open = 0usize;
-    // Claude Code can report one subagent stop several times; keep the first.
+    // Subagent markers are folded per agent ID. Claude Code also fires
+    // SubagentStop for its own internal agents (prompt suggestions, `/btw`)
+    // with an empty agent type and no SubagentStart; those are not this
+    // session's subagents (hooks reference, verified against E21/E22).
     let mut kinds: HashMap<String, String> = HashMap::new();
     let mut started: std::collections::HashSet<String> = Default::default();
     let mut stopped: std::collections::HashSet<String> = Default::default();
@@ -592,7 +624,10 @@ fn read_log(path: &Path, session: Option<&str>, limit: u64) -> Result<Log> {
                     }
                     let repeated = match (mark.event.as_str(), &mark.agent_id) {
                         ("SubagentStart", Some(id)) => !started.insert(id.clone()),
-                        ("SubagentStop", Some(id)) => !stopped.insert(id.clone()),
+                        ("SubagentStop", Some(id)) => {
+                            let internal = !started.contains(id) && mark.agent_type.is_none();
+                            !stopped.insert(id.clone()) || internal
+                        }
                         ("SubagentStop", None) => {
                             started.iter().all(|id| stopped.contains(id))
                                 && log.lifecycle.iter().any(|m| m.event == "SubagentStop")
@@ -774,8 +809,38 @@ pub fn discover_matching(repo: &Repo, filter: Option<&str>) -> Result<Vec<Sessio
             unreadable_lines: log.bad,
         });
     }
+    out.extend(guard_sessions(repo, &out, filter.as_deref()));
     out.sort_by(|a, b| b.started_ms.cmp(&a.started_ms).then(a.label.cmp(&b.label)));
     Ok(out)
+}
+
+/// Guards that no listed hook session points to, e.g. `guard -- codex` or a
+/// Claude run without the hook. They carry no calls, only file changes.
+fn guard_sessions(repo: &Repo, listed: &[Session], filter: Option<&str>) -> Vec<Session> {
+    let seen: std::collections::HashSet<String> =
+        listed.iter().flat_map(crate::changes::guard_ids).collect();
+    crate::guard::guard_ids(repo)
+        .into_iter()
+        .filter(|id| !seen.contains(id))
+        .map(|id| format!("guard {id}"))
+        .filter(|label| filter.is_none_or(|q| label.to_lowercase().contains(q)))
+        .map(|label| {
+            let id = &label["guard ".len()..];
+            let readable = crate::guard::guard_record(repo, id).is_some();
+            Session {
+                source: Source::Guard,
+                // `g<nanoseconds>` is the guard's start time.
+                started_ms: id[1..]
+                    .parse::<u128>()
+                    .map_or(0, |n| (n / 1_000_000) as u64),
+                ended_ms: None,
+                lifecycle: Vec::new(),
+                entries: Vec::new(),
+                unreadable_lines: usize::from(!readable),
+                label,
+            }
+        })
+        .collect()
 }
 
 /// Tool names with counts, most used first (ties by name).
@@ -1201,14 +1266,26 @@ pub fn render_text(sessions: &[Session], expand: bool, colour: bool) -> String {
             let kind = e.agent_type.as_deref().map_or(String::new(), |k| {
                 format!(" [{}]", crate::error::sanitize_diagnostic(k, 128))
             });
+            let launched = e.launched_agent.as_deref().map_or(String::new(), |id| {
+                format!(
+                    "  \u{2192} subagent {}{}",
+                    &id[..id.len().min(8)],
+                    if e.launch.as_deref() == Some("async_launched") {
+                        " (background)"
+                    } else {
+                        ""
+                    }
+                )
+            });
             out.push_str(&format!(
-                "  {} {} {}{}{}  {}{}\n",
+                "  {} {} {}{}{}  {}{}{}\n",
                 paint(colour, style::DIM, time),
                 paint(colour, color, mark),
                 if e.subagent { "\u{21b3} " } else { "" },
                 tool,
                 kind,
                 describe(e),
+                launched,
                 e.duration_ms
                     .map_or(String::new(), |d| format!("  {}", format_duration(d))),
             ));
@@ -1274,6 +1351,7 @@ mod tests {
             duration_ms: Some(5),
             error: None,
             subagent: false,
+            ..Entry::default()
         }
     }
 
@@ -1293,9 +1371,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.jsonl");
         let mut r = Recorder::new(Writer::create_new(&path).unwrap());
-        r.tool_use("t1", "Bash", &json!({"command": "npm test"}), false);
-        r.tool_use("t2", "Edit", &json!({"file_path": "a.js"}), true);
-        r.tool_use("t3", "mcp__github__create_issue", &json!({}), false);
+        r.tool_use("t1", "Bash", &json!({"command": "npm test"}), None);
+        r.tool_use("t2", "Edit", &json!({"file_path": "a.js"}), Some("t9"));
+        r.tool_use("t3", "mcp__github__create_issue", &json!({}), None);
         r.tool_result("t1", false);
         r.tool_result("t2", true);
         r.tool_result("unknown-id", false);
@@ -1336,6 +1414,8 @@ mod tests {
             json!({"event": "SubagentStop", "agent_id": "a1", "agent_type": "general-purpose"}),
             json!({"event": "SubagentStop", "agent_id": "a1"}),
             json!({"event": "SubagentStop"}),
+            json!({"event": "SubagentStop", "agent_id": "internal1"}),
+            json!({"event": "SubagentStop", "agent_id": "gap1", "agent_type": "Explore"}),
             json!({"event": "SessionEnd"}),
         ]
         .into_iter()
@@ -1350,9 +1430,12 @@ mod tests {
                 "SessionStart",
                 "SubagentStart",
                 "SubagentStop",
+                "SubagentStop",
                 "SessionEnd"
-            ]
+            ],
+            "internal agent stop dropped; a typed stop without a recorded start is kept"
         );
+        assert_eq!(log.lifecycle[3].agent_id.as_deref(), Some("gap1"));
         assert_eq!(log.entries.len(), 1);
         assert_eq!(
             log.entries[0].agent_type.as_deref(),

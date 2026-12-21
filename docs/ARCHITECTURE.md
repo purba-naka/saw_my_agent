@@ -19,7 +19,7 @@ Status: draft v1, updated to match the current source. Simplest design that sati
 
 Delayed abstractions: there is no `Agent` trait yet; `runner` handles `claude`, `maki` and the built-in `mock:pass`/`mock:fail` specs directly. No plugin system, no generic storage trait, no event bus.
 
-Modules (`src/lib.rs`): `cli`, `commands`, `diff`, `doctor`, `error`, `git`, `guard`, `lock`, `process`, `race`, `restore`, `runner` (private), `snapshot`, `store`, `timefmt`, `workspace`. `git` builds every git invocation (`Repo.git` is private, exposed via `Repo::git()`); `process` performs all spawning.
+Modules (`src/lib.rs`): `activity`, `changes`, `cli`, `commands`, `diff`, `doctor`, `error`, `git`, `guard`, `lock`, `process`, `race`, `restore`, `retention` (private), `runner` (private), `snapshot`, `store`, `style`, `timefmt`, `tui`, `workspace`. `changes` turns a session into read-only file diffs between saw snapshots. `git` builds every git invocation (`Repo.git` is private, exposed via `Repo::git()`); `process` performs all spawning.
 
 ## 1. System architecture
 

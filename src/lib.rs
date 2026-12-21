@@ -1,6 +1,7 @@
 //! saw_my_agent: run coding agents safely, then compare their results fairly.
 
 pub mod activity;
+pub mod changes;
 pub mod cli;
 pub mod commands;
 pub mod diff;

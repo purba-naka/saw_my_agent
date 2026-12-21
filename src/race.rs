@@ -642,6 +642,36 @@ pub fn load(repo: &Repo, id: Option<&str>) -> Result<Run> {
     }
     Ok(run)
 }
+/// Baseline tree and result tree of attempt `n` of run `id`, accepted only
+/// when `run.json` agrees with the evidence refs written during the race.
+pub fn attempt_trees(repo: &Repo, id: &str, n: usize) -> Result<(String, String)> {
+    let run = load(repo, Some(id))?;
+    let a = n
+        .checked_sub(1)
+        .and_then(|i| run.attempts.get(i))
+        .ok_or_else(|| Error::Operational("No such attempt".into()))?;
+    let (Some(baseline), Some(result)) = (a.baseline.as_deref(), a.result.as_deref()) else {
+        return Err(Error::Operational(format!(
+            "Attempt {n} has no result ({})",
+            a.status
+        )));
+    };
+    let pinned = |reference: String| {
+        repo.git()
+            .run(&["show-ref", "--verify", "--hash", &reference])
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default()
+    };
+    if pinned(format!("refs/saw/runs/{id}/{n}")) != result
+        || pinned(baseline_ref(id, n)) != baseline
+    {
+        return Err(Error::Operational(
+            "Run record does not match its evidence refs".into(),
+        ));
+    }
+    Ok((baseline.to_owned(), repo.git().commit_tree(result)?))
+}
+
 pub fn adopt(repo: &Repo, target: &str, name: Option<&str>) -> Result<String> {
     let invalid = || Error::Usage("Expected a completed run_id/n".into());
     let (id, n) = target.split_once('/').ok_or_else(invalid)?;
