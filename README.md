@@ -38,9 +38,13 @@ saw-my-agent guard -- claude -p "Create hello.txt containing hi" --permission-mo
 #   A  hello.txt
 # preview undo: saw-my-agent restore 79d3c41
 
+saw-my-agent show                       # what the last guard session changed
+saw-my-agent show --patch               # ...including the content, line by line
 saw-my-agent restore 79d3c41            # dry run: shows what would change
 saw-my-agent restore 79d3c41 --apply    # takes a safety snapshot, then restores
 ```
+
+`guard` also works around an interactive session: `saw-my-agent guard -- claude`, then `/exit` when done and run `saw-my-agent show`. Inside the session, interrupt Claude with Esc, not Ctrl-C: Ctrl-C reaches `saw-my-agent` too and ends the whole session (your changes stay covered by the before snapshot).
 
 You can also take snapshots by hand: `saw-my-agent snapshot -m "before agent"`, `saw-my-agent log`, `saw-my-agent show <id>`, `saw-my-agent diff <id>`.
 
@@ -92,6 +96,7 @@ Notes:
 | `doctor [--fix]` | Check Git, the repository, interrupted runs and the integrity of stored snapshots and runs |
 | `snapshot [-m msg]` | Capture the working tree, including untracked files, as Git objects |
 | `log [-n N] [--runs]` | List snapshots or race runs, newest first |
+| `show [--patch]` | What the last guard session changed (add `--patch` for the content) |
 | `show <id>` / `diff <a> [<b>]` | Inspect a snapshot or compare two |
 | `restore <id> [--apply]` | Make the working tree match a snapshot (dry run by default) |
 | `recover [--apply]` | Roll back a restore that stopped partway |

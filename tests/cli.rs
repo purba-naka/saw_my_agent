@@ -84,6 +84,53 @@ fn guard_recovers_files_deleted_by_a_shell_command() {
 }
 
 #[test]
+fn show_without_id_summarises_the_last_guard_session() {
+    let t = TempRepo::new();
+    t.write("a.txt", "a\n");
+    t.commit_all("init");
+    let none = run(t.path(), &["show"]);
+    assert!(none.status.success());
+    assert!(stdout(&none).contains("No guard session yet"));
+
+    // The command run under guard edits b.txt, whose existing line holds a
+    // terminal escape sequence that must not reach the terminal raw.
+    t.write("b.txt", "# \u{1b}[31mred\n");
+    let out = run(
+        t.path(),
+        &[
+            "guard", "--", "git", "config", "--file", "b.txt", "core.x", "y",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let state = t.user_state();
+
+    let s = stdout(&run(t.path(), &["show"]));
+    assert!(s.contains("Last guard session"), "{s}");
+    assert!(
+        s.contains("1 file(s) changed: 1 modified, 0 created, 0 deleted"),
+        "{s}"
+    );
+    assert!(
+        s.contains("M  b.txt") && s.contains("saw-my-agent show --patch"),
+        "{s}"
+    );
+
+    let p = stdout(&run(t.path(), &["show", "--patch"]));
+    assert!(p.contains("+\tx = y"), "{p}");
+    assert!(p.contains("\\u{1b}[31mred"), "escape shown as text: {p}");
+    assert!(!p.contains('\u{1b}'), "raw ESC reached the terminal");
+
+    let j: Value = serde_json::from_str(&stdout(&run(t.path(), &["--json", "show"]))).unwrap();
+    assert_eq!(j["changes"].as_array().unwrap().len(), 1);
+    assert!(j["session"]["after"]["id"].is_string());
+    assert_eq!(state, t.user_state(), "show must not change anything");
+}
+
+#[test]
 fn guard_passes_through_the_wrapped_exit_code() {
     let t = TempRepo::new();
     t.write("a", "1");

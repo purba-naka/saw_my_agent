@@ -80,8 +80,12 @@ undo:   saw-my-agent restore 7f3a9c1 --apply
 - Output: snapshots newest first (committer time parsed from the commit ident; unreadable refs are skipped), or with `--runs` every run newest first, where a corrupt/unreadable `run.json` is listed as such.
 
 ### show
-- Syntax: `saw-my-agent show <id>` where id is a snapshot id/prefix. (Showing a run or `run/n` is planned; use `compare` for runs.)
-- Output: snapshot id, tree, created time, message, and files changed vs current HEAD.
+- Syntax: `saw-my-agent show [<id>] [--patch]`.
+- Without an id: the last guard session. Prints start and end time, duration, the files changed between the guard's before and after snapshots, and the undo command. If the last session did not finish (no after snapshot), prints its recovery snapshot instead. "No guard session yet" when there is none. Read-only.
+- With an id (snapshot id/prefix): snapshot id, tree, created time, message, and files changed vs current HEAD. (Showing a run or `run/n` is planned; use `compare` for runs.)
+- `--patch` adds the unified diff (`git diff --no-ext-diff --no-textconv --no-color`). Control characters in file contents are escaped (e.g. `\u{1b}`) and output is capped at 1 MiB.
+- Sessions are found from snapshot messages: `guard before` and `guard after <before-id>`. Older after snapshots without the id pair with the nearest older before.
+- JSON: `{session: {before, after|null}, changes, patch|null}` without an id; `{snapshot, vs_head, patch|null}` with an id.
 
 ### diff
 - Syntax: `saw-my-agent diff <a> [<b>]` (b defaults to working tree). Planned, not yet implemented: `--stat`.

@@ -183,7 +183,14 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             }
             Ok(0)
         }
-        Command::Show { id } => {
+        Command::Show { id: None, patch } => {
+            let repo = Repo::open(&start)?;
+            show_last_session(cli, &repo, *patch)
+        }
+        Command::Show {
+            id: Some(id),
+            patch,
+        } => {
             let repo = Repo::open(&start)?;
             let s = snapshot::resolve(&repo, id)?;
             let base = match repo.git().head_tree()? {
@@ -191,9 +198,14 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 None => repo.git().empty_tree()?,
             };
             let changes = diff::diff_trees(repo.git(), &base, &s.tree)?;
+            let text = if *patch {
+                Some(patch_text(&repo, &base, &s.tree)?)
+            } else {
+                None
+            };
             if cli.json {
                 print_json(
-                    &serde_json::json!({ "snapshot": s, "vs_head": changes }),
+                    &serde_json::json!({ "snapshot": s, "vs_head": changes, "patch": text }),
                     cli.json_envelope,
                 )?;
             } else {
@@ -203,6 +215,10 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 println!("message  {}", s.message);
                 println!("vs current HEAD: {} changed file(s)", changes.len());
                 print_changes(&changes);
+                if let Some(t) = text {
+                    println!();
+                    print!("{t}");
+                }
             }
             Ok(0)
         }
@@ -408,6 +424,110 @@ fn doctor_cmd(cli: &Cli, start: &std::path::Path, fix: bool) -> Result<i32> {
     } else {
         0
     })
+}
+
+/// Patches show file contents, which may contain terminal control sequences;
+/// escape them and cap the size like other external text.
+fn patch_text(repo: &Repo, a: &str, b: &str) -> Result<String> {
+    const MAX_PATCH_BYTES: usize = 1024 * 1024;
+    let raw = repo.git().diff_patch(a, b)?;
+    Ok(crate::error::sanitize_diagnostic(&raw, MAX_PATCH_BYTES))
+}
+
+fn duration_text(secs: u64) -> String {
+    match secs {
+        0..=59 => format!("{secs}s"),
+        60..=3599 => format!("{}m{:02}s", secs / 60, secs % 60),
+        _ => format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60),
+    }
+}
+
+fn show_last_session(cli: &Cli, repo: &Repo, patch: bool) -> Result<i32> {
+    let Some(session) = guard::last_session(repo)? else {
+        if cli.json {
+            print_json(&serde_json::Value::Null, cli.json_envelope)?;
+        } else {
+            println!("No guard session yet. Start one with: saw-my-agent guard -- <command>");
+        }
+        return Ok(0);
+    };
+    let before = &session.before;
+    let Some(after) = &session.after else {
+        if cli.json {
+            print_json(&session, cli.json_envelope)?;
+        } else {
+            println!(
+                "The last guard session did not finish (started {}, recovery snapshot {}).",
+                timefmt::utc(before.created),
+                short(&before.id)
+            );
+            println!(
+                "See what changed since then: saw-my-agent diff {}",
+                short(&before.id)
+            );
+            println!(
+                "Undo (preview first):        saw-my-agent restore {}",
+                short(&before.id)
+            );
+        }
+        return Ok(0);
+    };
+    let changes = diff::diff_trees(repo.git(), &before.tree, &after.tree)?;
+    let text = if patch {
+        Some(patch_text(repo, &before.tree, &after.tree)?)
+    } else {
+        None
+    };
+    if cli.json {
+        return print_json(
+            &serde_json::json!({ "session": session, "changes": changes, "patch": text }),
+            cli.json_envelope,
+        )
+        .map(|()| 0);
+    }
+    println!(
+        "Last guard session: {} -> {} ({})",
+        timefmt::utc(before.created),
+        timefmt::utc(after.created),
+        duration_text(after.created.saturating_sub(before.created))
+    );
+    if changes.is_empty() {
+        println!("No files changed.");
+    } else {
+        let c = diff::counts(&changes);
+        println!(
+            "{} file(s) changed: {} modified, {} created, {} deleted",
+            changes.len(),
+            c.modified,
+            c.added,
+            c.deleted
+        );
+        print_changes(&changes);
+    }
+    match text {
+        Some(t) if !t.is_empty() => {
+            println!();
+            print!("{t}");
+        }
+        Some(_) => {}
+        None if !changes.is_empty() => {
+            println!();
+            println!("See the content:  saw-my-agent show --patch");
+        }
+        None => {}
+    }
+    if !changes.is_empty() {
+        println!(
+            "Undo (preview):   saw-my-agent restore {}",
+            short(&before.id)
+        );
+        if changes.iter().any(|c| c.letter() == 'A') {
+            println!(
+                "                  (new files are kept unless you also delete them; see the preview)"
+            );
+        }
+    }
+    Ok(0)
 }
 
 fn print_changes(changes: &[Change]) {

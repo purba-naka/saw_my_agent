@@ -266,6 +266,13 @@ impl Git {
             .to_owned())
     }
 
+    /// Unified diff between two trees, as Git would print it. External diff
+    /// drivers, textconv and colour are disabled so repository config cannot
+    /// run programs or inject escape codes here.
+    pub fn diff_patch(&self, a: &str, b: &str) -> Result<String> {
+        self.run(&["diff", "--no-ext-diff", "--no-textconv", "--no-color", a, b])
+    }
+
     /// Object id of the empty tree for this repository's hash algorithm.
     pub fn empty_tree(&self) -> Result<String> {
         Ok(self

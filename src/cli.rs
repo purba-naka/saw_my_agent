@@ -79,9 +79,13 @@ pub enum Command {
         #[arg(long)]
         runs: bool,
     },
-    /// Show details of one snapshot.
+    /// Show what the last guard session changed, or details of one snapshot.
     Show {
-        id: String,
+        /// Snapshot to show; omit to show the last guard session.
+        id: Option<String>,
+        /// Also print the content changes (unified diff).
+        #[arg(long)]
+        patch: bool,
     },
     /// Show file changes between two snapshots, or a snapshot and the working tree.
     Diff {
