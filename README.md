@@ -108,6 +108,10 @@ Notes:
 
 Agent specs: `claude[:model]`, `maki[:model]`, and the built-in `mock:pass` / `mock:fail` used by the test suite. Run `saw-my-agent <command> --help` for every option.
 
+## Terminal output
+
+In a terminal, `log`, `doctor` and race reports are shown as aligned tables, with colour for statuses and for added (green), modified (yellow) and deleted (red) files. When output is piped or redirected it stays plain text, and `--json` is unchanged. Set `NO_COLOR=1` to turn colour off.
+
 ## Exit codes and JSON
 
 | Code | Meaning |

@@ -14,6 +14,7 @@ pub mod restore;
 mod runner;
 pub mod snapshot;
 pub mod store;
+pub mod style;
 pub mod timefmt;
 pub mod workspace;
 

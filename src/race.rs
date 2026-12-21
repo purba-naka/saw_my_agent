@@ -150,6 +150,11 @@ impl Run {
         self.attempts.iter().any(|a| a.status != "completed")
     }
     pub fn display(&self) {
+        use crate::style::{self, Stream};
+        if style::on(Stream::Out) {
+            print!("{}", self.pretty());
+            return;
+        }
         println!("Run {}  base {}", self.id, self.base);
         for (i, a) in self.attempts.iter().enumerate() {
             let cost = a
@@ -189,6 +194,75 @@ impl Run {
         }
     }
 }
+impl Run {
+    /// Table for terminals. Unknown values stay `?`/`unknown`, never 0.
+    fn pretty(&self) -> String {
+        use crate::style::{self, Cell};
+        let q = |x: Option<u64>| x.map_or("?".to_string(), |v| v.to_string());
+        let rows: Vec<Vec<Cell>> = self
+            .attempts
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let m = &a.metrics;
+                let status_color = match a.status.as_str() {
+                    "completed" => style::GREEN,
+                    "check_failed" | "failed" | "setup_failed" => style::RED,
+                    _ => style::YELLOW,
+                };
+                let check = match a.check {
+                    Some(true) => Cell::colored("PASS", style::GREEN),
+                    Some(false) => Cell::colored("FAIL", style::RED),
+                    None => Cell::plain("-"),
+                };
+                let mut notes = Vec::new();
+                if m.cache_read_tokens.is_some() || m.cache_creation_tokens.is_some() {
+                    let c = m.cache_read_tokens.unwrap_or(0) + m.cache_creation_tokens.unwrap_or(0);
+                    notes.push(format!("+{c} cached"));
+                }
+                if let Some(d) = m.permission_denials.filter(|&d| d > 0) {
+                    notes.push(format!("denied={d}"));
+                }
+                if let Some(s) = m.subagents.filter(|&s| s > 0) {
+                    notes.push(format!("subagents={s}"));
+                }
+                vec![
+                    Cell::plain((i + 1).to_string()),
+                    Cell::plain(&a.agent),
+                    Cell::colored(&a.status, status_color),
+                    check,
+                    Cell::plain(a.files.map_or("?".into(), |v| v.to_string())),
+                    Cell::plain(format!("{}/{}", q(m.input_tokens), q(m.output_tokens))),
+                    Cell::plain(m.cost_usd.map_or("unknown".into(), |v| format!("${v:.4}"))),
+                    Cell::plain(format!("{:.1}s", a.duration_ms as f64 / 1000.0)),
+                    Cell::plain(notes.join("  ")),
+                ]
+            })
+            .collect();
+        format!(
+            "{} {}  base {}\n{}",
+            style::paint(true, style::BOLD, "Run"),
+            self.id,
+            style::paint(true, style::DIM, &self.base),
+            style::table(
+                true,
+                &[
+                    "#",
+                    "AGENT",
+                    "STATUS",
+                    "CHECK",
+                    "FILES",
+                    "TOKENS in/out",
+                    "COST",
+                    "TIME",
+                    "NOTES"
+                ],
+                &rows
+            )
+        )
+    }
+}
+
 fn io(e: std::io::Error) -> Error {
     Error::io("race storage", e)
 }
@@ -877,4 +951,29 @@ fn denial_warning_never_suggests_the_mode_already_in_use() {
     );
     assert!(accept.contains("still refused"), "{accept}");
     assert!(accept.contains("outside the worktree"), "{accept}");
+}
+
+#[cfg(test)]
+#[test]
+fn pretty_table_keeps_unknowns_and_colours_status() {
+    let t = common::TempRepo::new();
+    t.write("a", "1");
+    t.commit_all("base");
+    let repo = Repo::open(t.path()).unwrap();
+    let run = execute(
+        &repo,
+        &["mock:pass".into(), "mock:fail".into()],
+        "p",
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let out = run.pretty();
+    println!("{out}");
+    assert!(out.contains("[32mcompleted"), "{out:?}");
+    assert!(out.contains("[31mfailed"), "{out:?}");
+    assert!(out.contains("TOKENS in/out") && out.contains("mock:fail"));
+    assert!(out.contains("unknown"), "mock cost is unknown, not 0");
 }

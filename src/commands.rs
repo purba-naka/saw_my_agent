@@ -12,6 +12,7 @@ use crate::lock::Lock;
 use crate::restore::{self, Action};
 use crate::snapshot::{self, short};
 use crate::store::Repo;
+use crate::style::{self, Cell, Stream};
 use crate::timefmt;
 use crate::workspace::{CleanReport, State, Status};
 use crate::{Result as R, guard};
@@ -137,6 +138,45 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                     print_json(&all, cli.json_envelope)?;
                 } else if all.is_empty() {
                     println!("no runs yet (try: saw-my-agent race)");
+                } else if style::on(Stream::Out) {
+                    let rows: Vec<Vec<Cell>> = all
+                        .iter()
+                        .map(|r| {
+                            let when = r
+                                .created_at_ms
+                                .map_or("unknown".into(), |ms| timefmt::utc(ms / 1000));
+                            let (state, color) = if !r.readable {
+                                ("UNREADABLE", style::RED)
+                            } else if r.failed {
+                                ("has failures", style::YELLOW)
+                            } else {
+                                ("all completed", style::GREEN)
+                            };
+                            vec![
+                                Cell::plain(&r.id),
+                                Cell::plain(when),
+                                Cell::plain(if r.readable {
+                                    r.attempts.to_string()
+                                } else {
+                                    "-".into()
+                                }),
+                                Cell::plain(if r.readable {
+                                    short(&r.base).to_string()
+                                } else {
+                                    "-".into()
+                                }),
+                                Cell::colored(state, color),
+                            ]
+                        })
+                        .collect();
+                    print!(
+                        "{}",
+                        style::table(
+                            true,
+                            &["RUN", "WHEN (UTC)", "ATTEMPTS", "BASE", "STATE"],
+                            &rows
+                        )
+                    );
                 } else {
                     for r in &all {
                         let when = r
@@ -171,6 +211,21 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 print_json(&all, cli.json_envelope)?;
             } else if all.is_empty() {
                 println!("no snapshots yet (try: saw-my-agent snapshot)");
+            } else if style::on(Stream::Out) {
+                let rows: Vec<Vec<Cell>> = all
+                    .iter()
+                    .map(|s| {
+                        vec![
+                            Cell::colored(short(&s.id), style::YELLOW),
+                            Cell::plain(timefmt::utc(s.created)),
+                            Cell::plain(s.message.trim_start_matches("saw snapshot: ")),
+                        ]
+                    })
+                    .collect();
+                print!(
+                    "{}",
+                    style::table(true, &["ID", "WHEN (UTC)", "MESSAGE"], &rows)
+                );
             } else {
                 for s in &all {
                     println!(
@@ -367,8 +422,10 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             } else {
                 let c = diff::counts(&report.changes);
                 eprintln!();
+                let bold = |t: &str| style::paint(style::on(Stream::Err), style::BOLD, t);
                 eprintln!(
-                    "guard: before snap {}  after snap {}",
+                    "{}: before snap {}  after snap {}",
+                    bold("guard"),
                     short(&report.before.id),
                     short(&report.after.id)
                 );
@@ -376,9 +433,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                     "changed: {} modified, {} created, {} deleted (command exit {})",
                     c.modified, c.added, c.deleted, report.exit_code
                 );
-                for ch in &report.changes {
-                    eprintln!("  {}  {}", ch.letter(), ch.path);
-                }
+                eprint!("{}", change_line(&report.changes, style::on(Stream::Err)));
                 if !report.changes.is_empty() {
                     eprintln!(
                         "preview undo: saw-my-agent restore {}",
@@ -409,14 +464,32 @@ fn doctor_cmd(cli: &Cli, start: &std::path::Path, fix: bool) -> Result<i32> {
     if cli.json {
         print_json(&checks, cli.json_envelope)?;
     } else {
-        for c in &checks {
-            let tag = match c.level {
-                Level::Ok => "ok",
-                Level::Note => "note",
-                Level::Warn => "warn",
-                Level::Fail => "FAIL",
-            };
-            println!("{:<14} {:<5} {}", c.name, tag, c.detail);
+        let level = |l: Level| match l {
+            Level::Ok => ("ok", style::GREEN),
+            Level::Note => ("note", style::CYAN),
+            Level::Warn => ("warn", style::YELLOW),
+            Level::Fail => ("FAIL", style::RED),
+        };
+        if style::on(Stream::Out) {
+            let rows: Vec<Vec<Cell>> = checks
+                .iter()
+                .map(|c| {
+                    let (tag, color) = level(c.level);
+                    vec![
+                        Cell::plain(&c.name),
+                        Cell::colored(tag, color),
+                        Cell::plain(&c.detail),
+                    ]
+                })
+                .collect();
+            print!(
+                "{}",
+                style::table(true, &["CHECK", "STATUS", "DETAIL"], &rows)
+            );
+        } else {
+            for c in &checks {
+                println!("{:<14} {:<5} {}", c.name, level(c.level).0, c.detail);
+            }
         }
     }
     Ok(if checks.iter().any(|c| c.level == Level::Fail) {
@@ -486,7 +559,8 @@ fn show_last_session(cli: &Cli, repo: &Repo, patch: bool) -> Result<i32> {
         .map(|()| 0);
     }
     println!(
-        "Last guard session: {} -> {} ({})",
+        "{}: {} -> {} ({})",
+        style::paint(style::on(Stream::Out), style::BOLD, "Last guard session"),
         timefmt::utc(before.created),
         timefmt::utc(after.created),
         duration_text(after.created.saturating_sub(before.created))
@@ -530,10 +604,19 @@ fn show_last_session(cli: &Cli, repo: &Repo, patch: bool) -> Result<i32> {
     Ok(0)
 }
 
+fn change_line(changes: &[Change], on: bool) -> String {
+    changes
+        .iter()
+        .map(|c| {
+            let letter = c.letter();
+            let tag = style::paint(on, style::change_color(letter), &letter.to_string());
+            format!("  {tag}  {}\n", c.path)
+        })
+        .collect()
+}
+
 fn print_changes(changes: &[Change]) {
-    for c in changes {
-        println!("  {}  {}", c.letter(), c.path);
-    }
+    print!("{}", change_line(changes, style::on(Stream::Out)));
 }
 
 fn print_plan(plan: &restore::Plan, id: &str) {
