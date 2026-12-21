@@ -159,7 +159,7 @@ Ratatui viewer for `log` and `compare` is a post-MVP idea; not justified until t
 ### activity
 - Syntax: `saw-my-agent activity [<session>] [--text [--expand]]`.
 - Reads `.git/saw/activity/*.jsonl` (hook sessions) and `.git/saw/runs/<id>/<n>/activity.jsonl` (race attempts), newest first. `<session>` filters by label (`hook <claude-session-id>`, `race <run>/<n>`), case-insensitive substring.
-- On an interactive terminal: a browser with expandable rows. Keys: Up/Down or j/k, PageUp/PageDown, g/G, Enter/Space toggle, Right/l expand, Left/h collapse, `e`/`c` expand/collapse all, `/` filter (tool, target or input text), `m` MCP only, `f` failed only, `q`/Esc/Ctrl-C quit. Otherwise (piped, `--text`) an outline; `--expand` adds each call's full input.
+- On an interactive terminal: a live table that reloads every two seconds. Click a session or call to toggle details, scroll with the wheel, or press Tab to cycle All/MCP/Failed. STALE means the last refresh failed. The table shortens long targets; expand a row to inspect the recorded input. Keys: Up/Down or j/k, PageUp/PageDown, g/G, Enter/Space toggle, Right/l expand, Left/h collapse, `e`/`c` expand/collapse all, `/` filter (tool, target or input text), `m` MCP only, `f` failed only, `q`/Esc/Ctrl-C quit. Otherwise (piped, `--text`) an outline; `--expand` adds each call's full input.
 - `--json`: array of sessions with their entries. Unknown outcomes are `ok: null`, shown as `?`.
 - Control characters in tool inputs are escaped before display.
 

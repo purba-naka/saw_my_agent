@@ -8,25 +8,28 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::io::{self, Stdout};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    DisableMouseCapture, EnableMouseCapture, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use ratatui::layout::{Constraint, Layout};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{List, ListItem, ListState, Paragraph, Scrollbar, ScrollbarState};
 use ratatui::{Frame, Terminal};
 
-use crate::activity::{Entry, Session, describe, is_mcp, mcp_server, summary};
+use crate::activity::{Entry, Session, describe, is_mcp, mcp_server};
 use crate::error::{Error, Result, sanitize_diagnostic};
 use crate::timefmt::utc;
 
-const HELP: &str = "↑↓/jk move  Enter/Space toggle  ←/h back  e/c expand/collapse all  / filter  m MCP  f failed  q quit";
+const HELP: &str = " ↑↓ Move   Enter/Click Details   Tab Filter   / Search   q quit   e/c Expand/Collapse   m MCP   f Failed";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -66,7 +69,9 @@ pub struct App {
     filtering: bool,
     mcp_only: bool,
     failed_only: bool,
-    page: usize,
+    body: Cell<Rect>,
+    root: std::path::PathBuf,
+    stale: bool,
     // Set by `draw` (which takes &self): pane width for wrapping and scroll offset.
     width: Cell<usize>,
     offset: Cell<usize>,
@@ -109,17 +114,124 @@ fn display_tool(tool: &str) -> String {
     }
 }
 
-fn wrap(text: &str, width: usize, out: &mut Vec<String>) {
-    let width = width.max(10);
-    for raw in text.split('\n') {
-        let chars: Vec<char> = raw.chars().collect();
-        if chars.is_empty() {
-            out.push(String::new());
+fn fit(text: &str, width: usize) -> String {
+    let line = Line::raw(text);
+    let mut used = 0;
+    let mut out = String::new();
+    let clipped = line.width() > width;
+    for g in line.styled_graphemes(Style::default()) {
+        let n = Span::raw(g.symbol).width();
+        if used + n + usize::from(clipped) > width {
+            break;
         }
-        for chunk in chars.chunks(width) {
-            out.push(chunk.iter().collect());
-        }
+        used += n;
+        out.push_str(g.symbol);
     }
+    if clipped && width > 0 {
+        out.push('…');
+        used += 1;
+    }
+    out.push_str(&" ".repeat(width - used));
+    out
+}
+
+fn wrap(text: &str, width: usize, out: &mut Vec<String>) {
+    for raw in text.split('\n') {
+        let mut part = String::new();
+        let mut used = 0;
+        for g in Line::raw(raw).styled_graphemes(Style::default()) {
+            let n = Span::raw(g.symbol).width();
+            if used + n > width.max(2) {
+                out.push(std::mem::take(&mut part));
+                used = 0;
+            }
+            used += n;
+            part.push_str(g.symbol);
+        }
+        out.push(part);
+    }
+}
+
+fn columns(width: usize, row: Option<(&Entry, bool)>, root: &std::path::Path) -> Line<'static> {
+    let mut cells = Vec::new();
+    let wide = width >= 72;
+    let tool_width = if wide { 16 } else { (width / 4).min(12) };
+    let duration = width >= 48;
+    let mut fields = vec![
+        (2, ""),
+        (if wide { 8 } else { 0 }, "TIME UTC"),
+        (if wide { 9 } else { 1 }, if wide { "STATUS" } else { "S" }),
+        (tool_width, "TOOL"),
+        (0, "TARGET / ACTION"),
+        (if duration { 9 } else { 0 }, "DURATION"),
+    ];
+    let used: usize = fields.iter().filter(|f| f.0 > 0).map(|f| f.0 + 3).sum();
+    fields[4].0 = width.saturating_sub(used);
+    let mut values: Vec<_> = fields
+        .iter()
+        .map(|(_, label)| (label.to_string(), Color::LightCyan))
+        .collect();
+    if let Some((e, open)) = row {
+        let (status, color) = match e.ok {
+            Some(true) => (if wide { "✓ SUCCESS" } else { "✓" }, Color::Green),
+            Some(false) => (if wide { "✗ FAILED" } else { "✗" }, Color::LightRed),
+            None => (if wide { "? UNKNOWN" } else { "?" }, Color::Yellow),
+        };
+        let tool_color = match e.tool.as_str() {
+            _ if is_mcp(&e.tool) => Color::Cyan,
+            "Bash" | "PowerShell" => Color::LightMagenta,
+            "Read" => Color::LightBlue,
+            "Edit" => Color::Yellow,
+            "Write" => Color::Green,
+            _ => Color::White,
+        };
+        let tool = mcp_server(&e.tool).unwrap_or(&e.tool);
+        let target = if let Some((_, method)) = e
+            .tool
+            .strip_prefix("mcp__")
+            .and_then(|s| s.split_once("__"))
+        {
+            method.to_string()
+        } else if e.input["_truncated"] == true {
+            format!("Input truncated · {} bytes", e.input["_bytes"])
+        } else if let Some(path) = e.input["file_path"].as_str() {
+            let path = std::path::Path::new(path);
+            path.strip_prefix(root)
+                .unwrap_or(path)
+                .display()
+                .to_string()
+        } else if let Some(query) = e.input["query"].as_str() {
+            query.to_owned()
+        } else {
+            let desc = describe(e);
+            if desc.starts_with(['{', '[']) {
+                "View input".into()
+            } else {
+                desc
+            }
+        };
+        values = vec![
+            (if open { " ▾" } else { " ▸" }.into(), Color::LightCyan),
+            (clock(e.ts_ms), Color::Gray),
+            (status.into(), color),
+            (
+                format!("{}{}", if e.subagent { "↳ " } else { "" }, clean(tool)),
+                tool_color,
+            ),
+            (clean(&target).replace('\n', " "), Color::White),
+            (e.duration_ms.map_or("—".into(), fmt_duration), Color::Gray),
+        ];
+    }
+    for ((n, _), (value, color)) in fields.into_iter().zip(values) {
+        if n == 0 {
+            continue;
+        }
+        if !cells.is_empty() {
+            cells.push(Span::styled(" │ ", dim()));
+        }
+        cells.push(Span::styled(fit(&value, n), Style::default().fg(color)));
+    }
+    Line::from(cells)
 }
 
 fn detail_lines(e: &Entry, width: usize) -> Vec<String> {
@@ -154,9 +266,24 @@ fn detail_lines(e: &Entry, width: usize) -> Vec<String> {
         );
     }
     out.push("input:".to_string());
-    let pretty = serde_json::to_string_pretty(&e.input).unwrap_or_default();
-    for l in pretty.lines() {
-        wrap(&clean(l), width, &mut out);
+    if let Some(map) = e.input.as_object() {
+        for (key, value) in map {
+            let text = value
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| serde_json::to_string_pretty(value).unwrap_or_default());
+            wrap(
+                &format!(
+                    "  {}: {}",
+                    clean(key),
+                    sanitize_diagnostic(&text, 65536).replace('\t', "    ")
+                ),
+                width,
+                &mut out,
+            );
+        }
+    } else {
+        wrap(&clean(&e.input.to_string()), width, &mut out);
     }
     out
 }
@@ -176,7 +303,9 @@ impl App {
             filtering: false,
             mcp_only: false,
             failed_only: false,
-            page: 10,
+            body: Cell::default(),
+            root: Default::default(),
+            stale: false,
             width: Cell::new(80),
             offset: Cell::new(0),
         }
@@ -218,21 +347,18 @@ impl App {
                 continue;
             }
             let open = self.open_sessions.contains(&si);
-            let shown: Vec<Entry> = vis.iter().map(|&i| s.entries[i].clone()).collect();
-            let failed = shown.iter().filter(|e| e.ok == Some(false)).count();
-            let mcp = shown.iter().filter(|e| is_mcp(&e.tool)).count();
-            let top: Vec<String> = summary(&shown)
-                .into_iter()
-                .take(4)
-                .map(|(t, n)| format!("{}×{n}", display_tool(&t)))
-                .collect();
+            let failed = vis
+                .iter()
+                .filter(|&&i| s.entries[i].ok == Some(false))
+                .count();
+            let mcp = vis.iter().filter(|&&i| is_mcp(&s.entries[i].tool)).count();
             let mut spans = vec![
                 Span::styled(
                     format!("{} {}", if open { "▾" } else { "▸" }, clean(&s.label)),
                     Style::default().add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(format!("  {}", utc(s.started_ms / 1000)), dim()),
-                Span::raw(format!("  {} calls  {}", shown.len(), top.join(" "))),
+                Span::raw(format!("  {} calls", vis.len())),
             ];
             if failed > 0 {
                 spans.push(Span::styled(
@@ -263,34 +389,16 @@ impl App {
             }
             for &ei in &vis {
                 let e = &s.entries[ei];
-                let (mark, color) = match e.ok {
-                    Some(true) => ("✓", Color::Green),
-                    Some(false) => ("✗", Color::Red),
-                    None => ("?", Color::Yellow),
-                };
-                let tool_style = if is_mcp(&e.tool) {
-                    Style::default().fg(Color::Cyan)
-                } else {
-                    Style::default()
-                };
-                let mut spans = vec![
-                    Span::raw("    "),
-                    Span::styled(clock(e.ts_ms), dim()),
-                    Span::styled(format!(" {mark} "), Style::default().fg(color)),
-                ];
-                if e.subagent {
-                    spans.push(Span::raw("↳ "));
-                }
-                spans.push(Span::styled(display_tool(&e.tool), tool_style));
-                spans.push(Span::raw(format!(" {}", describe(e))));
-                if let Some(d) = e.duration_ms {
-                    spans.push(Span::styled(format!("  {}", fmt_duration(d)), dim()));
-                }
+
                 rows.push(Row {
                     kind: RowKind::Entry,
                     session: si,
                     entry: ei,
-                    line: Line::from(spans),
+                    line: columns(
+                        width,
+                        Some((e, self.open_entries.contains(&(si, ei)))),
+                        &self.root,
+                    ),
                 });
                 if self.open_entries.contains(&(si, ei)) {
                     for l in detail_lines(e, width.saturating_sub(10)) {
@@ -298,7 +406,10 @@ impl App {
                             kind: RowKind::Detail,
                             session: si,
                             entry: ei,
-                            line: Line::from(Span::styled(format!("        {l}"), dim())),
+                            line: Line::from(vec![
+                                Span::styled("    │  ", Style::default().fg(Color::Cyan)),
+                                Span::styled(l, Style::default().fg(Color::Gray)),
+                            ]),
                         });
                     }
                 }
@@ -414,8 +525,22 @@ impl App {
             KeyCode::Char('q') | KeyCode::Esc => return Action::Quit,
             KeyCode::Up | KeyCode::Char('k') => self.selected = self.selected.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => self.selected = (self.selected + 1).min(last),
-            KeyCode::PageUp => self.selected = self.selected.saturating_sub(self.page),
-            KeyCode::PageDown => self.selected = (self.selected + self.page).min(last),
+            KeyCode::PageUp => {
+                self.selected = self
+                    .selected
+                    .saturating_sub(self.body.get().height.max(1) as usize)
+            }
+            KeyCode::PageDown => {
+                self.selected = (self.selected + self.body.get().height.max(1) as usize).min(last)
+            }
+            KeyCode::Tab => {
+                (self.mcp_only, self.failed_only) = match (self.mcp_only, self.failed_only) {
+                    (false, false) => (true, false),
+                    (true, false) => (false, true),
+                    _ => (false, false),
+                };
+                self.refilter();
+            }
             KeyCode::Char('g') | KeyCode::Home => self.selected = 0,
             KeyCode::Char('G') | KeyCode::End => self.selected = last,
             KeyCode::Enter | KeyCode::Char(' ') => self.toggle(false),
@@ -448,18 +573,124 @@ impl App {
         Action::None
     }
 
+    fn mouse(&mut self, mouse: MouseEvent) {
+        let body = self.body.get();
+        if !body.contains((mouse.column, mouse.row).into()) {
+            return;
+        }
+        let len = self.rows().len();
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let i = self.offset.get() + (mouse.row - body.y) as usize;
+                if i < len {
+                    self.selected = i;
+                    self.toggle(false);
+                }
+            }
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                let max = len.saturating_sub(body.height as usize);
+                let offset = if mouse.kind == MouseEventKind::ScrollDown {
+                    (self.offset.get() + 3).min(max)
+                } else {
+                    self.offset.get().saturating_sub(3)
+                };
+                self.offset.set(offset);
+                self.selected = self
+                    .selected
+                    .clamp(offset, offset + body.height as usize - 1);
+            }
+            _ => {}
+        }
+    }
+
+    fn refresh(&mut self, next: Result<Vec<Session>>) {
+        self.stale = next.is_err();
+        let Ok(next) = next else { return };
+        if next == self.sessions {
+            return;
+        }
+        let rows = self.rows();
+        let selected = rows.get(self.selected);
+        let detail_offset = rows[..self.selected.min(rows.len())]
+            .iter()
+            .rev()
+            .take_while(|r| r.kind == RowKind::Detail)
+            .count();
+        let positions: std::collections::HashMap<_, _> = next
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (&s.label, i))
+            .collect();
+        let remap = |i: usize| positions.get(&self.sessions[i].label).copied();
+        self.open_sessions = self
+            .open_sessions
+            .iter()
+            .filter_map(|&i| remap(i))
+            .collect();
+        self.open_entries = self
+            .open_entries
+            .iter()
+            .filter_map(|&(i, j)| Some((remap(i)?, j)))
+            .collect();
+        for (i, s) in next.iter().enumerate() {
+            if !self.sessions.iter().any(|old| old.label == s.label) {
+                self.open_sessions.insert(i);
+            }
+        }
+        let anchor = selected.and_then(|r| Some((r.kind, remap(r.session)?, r.entry)));
+        self.sessions = next;
+        if let Some((kind, i, j)) = anchor {
+            self.select_key(kind, i, j);
+            if kind == RowKind::Detail {
+                let rows = self.rows();
+                let target = self.selected + detail_offset;
+                if rows
+                    .get(target)
+                    .is_some_and(|r| r.kind == kind && r.session == i && r.entry == j)
+                {
+                    self.selected = target;
+                }
+            }
+        } else {
+            self.clamp();
+        }
+    }
+
     fn header(&self) -> Line<'static> {
         let calls: usize = self.sessions.iter().map(|s| s.entries.len()).sum();
         let all = || self.sessions.iter().flat_map(|s| s.entries.iter());
         let failed = all().filter(|e| e.ok == Some(false)).count();
         let mcp = all().filter(|e| is_mcp(&e.tool)).count();
-        let mut spans = vec![Span::styled(
-            format!(
-                "saw-my-agent activity  {} sessions  {calls} calls  {failed} failed  {mcp} MCP",
-                self.sessions.len()
+        let success = all().filter(|e| e.ok == Some(true)).count();
+        let mut spans = vec![
+            Span::styled(
+                if self.stale { " STALE " } else { " LIVE " },
+                Style::default()
+                    .bg(if self.stale { Color::Red } else { Color::Cyan })
+                    .fg(Color::Black),
             ),
-            Style::default().add_modifier(Modifier::BOLD),
-        )];
+            Span::raw(format!(
+                "  {} sessions   {calls} calls   ",
+                self.sessions.len()
+            )),
+            Span::styled(
+                format!("{success} success   "),
+                Style::default().fg(Color::Green),
+            ),
+            Span::styled(
+                format!("{failed} failed   "),
+                Style::default().fg(Color::LightRed),
+            ),
+            Span::styled(format!("{mcp} MCP"), Style::default().fg(Color::Cyan)),
+        ];
+        spans.push(Span::raw(format!(
+            "   {} subagent calls",
+            all().filter(|e| e.subagent).count()
+        )));
+        Line::from(spans)
+    }
+    fn filters(&self) -> Line<'static> {
+        let mut spans = vec![Span::raw(" Activity   ")];
         let mut flags = Vec::new();
         if self.mcp_only {
             flags.push("[MCP only]".to_string());
@@ -472,6 +703,9 @@ impl App {
         } else if !self.filter.is_empty() {
             flags.push(format!("[filter: {}]", clean(&self.filter)));
         }
+        if flags.is_empty() {
+            flags.push("[All]   Tab: MCP / Failed   / Search".into());
+        }
         if !flags.is_empty() {
             spans.push(Span::styled(
                 format!("  {}", flags.join(" ")),
@@ -482,15 +716,30 @@ impl App {
     }
 
     pub fn draw(&self, frame: &mut Frame) {
-        let [head, body, foot] = Layout::vertical([
+        let [head, filters, labels, body, foot] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Min(1),
             Constraint::Length(1),
         ])
         .areas(frame.area());
-        self.width.set(body.width as usize);
+        self.body.set(body);
+        self.width.set(body.width.saturating_sub(1) as usize);
         frame.render_widget(Paragraph::new(self.header()), head);
-        frame.render_widget(Paragraph::new(Span::styled(HELP, dim())), foot);
+        frame.render_widget(Paragraph::new(self.filters()), filters);
+        frame.render_widget(
+            Paragraph::new(columns(self.width.get(), None, &self.root)).style(
+                Style::default()
+                    .bg(Color::Rgb(27, 43, 60))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            labels,
+        );
+        frame.render_widget(
+            Paragraph::new(HELP).style(Style::default().fg(Color::Gray).bg(Color::Rgb(27, 43, 60))),
+            foot,
+        );
 
         let rows = self.rows();
         if self.sessions.is_empty() {
@@ -506,13 +755,29 @@ impl App {
             frame.render_widget(Paragraph::new("Nothing matches the current filters."), body);
             return;
         }
-        let items: Vec<ListItem> = rows.iter().map(|r| ListItem::new(r.line.clone())).collect();
-        let list =
-            List::new(items).highlight_style(Style::default().add_modifier(Modifier::REVERSED));
+        let items = rows.iter().map(|r| {
+            let item = ListItem::new(r.line.clone());
+            if r.kind == RowKind::Session {
+                item.style(Style::default().bg(Color::Rgb(22, 32, 44)))
+            } else {
+                item
+            }
+        });
+        let list = List::new(items).highlight_style(
+            Style::default()
+                .bg(Color::Rgb(34, 65, 102))
+                .add_modifier(Modifier::BOLD),
+        );
         let mut state = ListState::default().with_offset(self.offset.get());
         state.select(Some(self.selected.min(rows.len() - 1)));
         frame.render_stateful_widget(list, body, &mut state);
         self.offset.set(state.offset());
+        if rows.len() > body.height as usize && !body.is_empty() {
+            let mut scroll =
+                ScrollbarState::new(rows.len().saturating_sub(body.height as usize) + 1)
+                    .position(state.offset());
+            frame.render_stateful_widget(Scrollbar::default(), body, &mut scroll);
+        }
     }
 }
 
@@ -521,8 +786,8 @@ struct TerminalGuard;
 impl TerminalGuard {
     fn enter() -> io::Result<TerminalGuard> {
         enable_raw_mode()?;
-        if let Err(e) = execute!(io::stdout(), EnterAlternateScreen) {
-            let _ = disable_raw_mode();
+        if let Err(e) = execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture) {
+            restore_terminal();
             return Err(e);
         }
         Ok(TerminalGuard)
@@ -531,7 +796,7 @@ impl TerminalGuard {
 
 fn restore_terminal() {
     let _ = disable_raw_mode();
-    let _ = execute!(io::stdout(), LeaveAlternateScreen);
+    let _ = execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen);
 }
 
 impl Drop for TerminalGuard {
@@ -540,24 +805,52 @@ impl Drop for TerminalGuard {
     }
 }
 
-fn event_loop(app: &mut App, terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> io::Result<()> {
+fn event_loop(
+    app: &mut App,
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    reload: impl Fn() -> Result<Vec<Session>>,
+) -> io::Result<()> {
+    let mut tick = Instant::now();
+    let interval = Duration::from_secs(2);
     loop {
-        terminal.draw(|f| app.draw(f))?;
-        if !event::poll(Duration::from_millis(200))? {
-            continue;
+        if tick.elapsed() >= interval {
+            app.refresh(reload());
+            tick = Instant::now();
         }
-        // Resize and other events just fall through to a redraw.
-        if let Event::Key(k) = event::read()?
-            && k.kind == KeyEventKind::Press
-            && app.handle_key(k) == Action::Quit
-        {
-            return Ok(());
+        terminal.draw(|f| app.draw(f))?;
+        while event::poll(interval.saturating_sub(tick.elapsed()))? {
+            match event::read()? {
+                Event::Key(k) if k.kind == KeyEventKind::Press => {
+                    if app.handle_key(k) == Action::Quit {
+                        return Ok(());
+                    }
+                }
+                Event::Mouse(m)
+                    if matches!(
+                        m.kind,
+                        MouseEventKind::Down(MouseButton::Left)
+                            | MouseEventKind::ScrollDown
+                            | MouseEventKind::ScrollUp
+                    ) =>
+                {
+                    app.mouse(m)
+                }
+                Event::Resize(..) => {}
+                _ if tick.elapsed() < interval => continue,
+                _ => {}
+            }
+            break;
         }
     }
 }
 
-pub fn run(sessions: Vec<Session>) -> Result<()> {
+pub fn run(
+    sessions: Vec<Session>,
+    root: &std::path::Path,
+    reload: impl Fn() -> Result<Vec<Session>>,
+) -> Result<()> {
     let mut app = App::new(sessions);
+    app.root = root.to_owned();
     let prev = Arc::new(std::panic::take_hook());
     let for_hook = Arc::clone(&prev);
     std::panic::set_hook(Box::new(move |info| {
@@ -569,7 +862,7 @@ pub fn run(sessions: Vec<Session>) -> Result<()> {
             TerminalGuard::enter().map_err(|e| Error::io("starting the terminal UI", e))?;
         let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))
             .map_err(|e| Error::io("starting the terminal UI", e))?;
-        event_loop(&mut app, &mut terminal).map_err(|e| Error::io("terminal UI", e))
+        event_loop(&mut app, &mut terminal, reload).map_err(|e| Error::io("terminal UI", e))
     })();
     let _ = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| prev(info)));
@@ -686,7 +979,7 @@ mod tests {
         app.handle_key(key(KeyCode::Char('m')));
         let t = texts(&app);
         assert_eq!(t.len(), 2);
-        assert!(t[1].contains("github›create_issue"));
+        assert!(t[1].contains("github") && t[1].contains("create_issue"));
         app.handle_key(key(KeyCode::Char('m')));
         app.handle_key(key(KeyCode::Char('f')));
         let t = texts(&app);
@@ -718,7 +1011,7 @@ mod tests {
         app.handle_key(key(KeyCode::Down)); // the failed Bash call
         app.handle_key(key(KeyCode::Enter));
         let all = texts(&app).join("\n");
-        assert!(all.contains("\"command\": \"cargo test\""));
+        assert!(all.contains("command: cargo test"));
         assert!(all.contains("status: failed"));
         assert!(all.contains("\\u{1b}[31mred"));
         assert!(!all.contains('\u{1b}'));
@@ -754,13 +1047,52 @@ mod tests {
     }
 
     #[test]
+    fn table_mouse_and_live_refresh() {
+        let mut app = App::new(fixture());
+        let view = render(&app);
+        assert!(view.contains("TIME UTC") && view.contains("DURATION"));
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 5,
+            row: app.body.get().y + 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.mouse(click);
+        assert!(render(&app).contains("file_path: src/a.rs"));
+        let mut next = fixture();
+        next.reverse();
+        app.refresh(Ok(next));
+        assert_eq!(app.current().unwrap().session, 1);
+        assert!(app.open_entries.contains(&(1, 0)));
+        app.refresh(Err(Error::Operational("offline".into())));
+        assert!(render(&app).contains("STALE"));
+        app.handle_key(key(KeyCode::Tab));
+        assert!(app.mcp_only);
+        app.handle_key(key(KeyCode::Tab));
+        assert!(app.failed_only && !app.mcp_only);
+    }
+
+    #[test]
+    fn responsive_columns_and_multiline_code() {
+        let e = entry(
+            "mcp__playwright__browser_run_code",
+            json!({"code":"first\nsecond"}),
+            Some(true),
+        );
+        for w in [40, 60, 72, 110] {
+            let row = columns(w, Some((&e, false)), std::path::Path::new(""));
+            assert_eq!(row.width(), w);
+            assert!(!row.to_string().contains("first"));
+        }
+        assert!(detail_lines(&e, 80).iter().any(|l| l == "second"));
+        assert_eq!(Line::raw(fit("中文中文", 5)).width(), 5);
+    }
+
+    #[test]
     fn unknown_ok_shows_question_mark() {
         let app = App::new(fixture());
         let t = texts(&app);
-        let grep = t
-            .iter()
-            .find(|l| l.starts_with("    ") && l.contains("Grep"))
-            .unwrap();
+        let grep = t.iter().find(|l| l.contains("Grep")).unwrap();
         assert!(grep.contains(" ? "));
     }
 }

@@ -24,7 +24,7 @@ const PREVIEW_BYTES: usize = 2 * 1024;
 pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_PENDING: usize = 10_000;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Entry {
     pub v: u32,
     pub ts_ms: u64,
@@ -261,7 +261,7 @@ pub enum Source {
     Race,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct Session {
     pub source: Source,
     /// `hook <session-id>` or `race <run-id>/<n>`.

@@ -452,18 +452,22 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             expand,
         } => {
             let repo = Repo::open(&start)?;
-            let mut sessions = crate::activity::discover(&repo)?;
-            if let Some(q) = session {
-                let q = q.to_lowercase();
-                sessions.retain(|s| s.label.to_lowercase().contains(&q));
-            }
+            let reload = || {
+                let mut sessions = crate::activity::discover(&repo)?;
+                if let Some(q) = session {
+                    let q = q.to_lowercase();
+                    sessions.retain(|s| s.label.to_lowercase().contains(&q));
+                }
+                Ok(sessions)
+            };
+            let sessions = reload()?;
             if cli.json {
                 print_json(&sessions, cli.json_envelope)?;
             } else if !*text
                 && style::on(Stream::Out)
                 && std::io::IsTerminal::is_terminal(&std::io::stdin())
             {
-                crate::tui::run(sessions)?;
+                crate::tui::run(sessions, repo.root(), reload)?;
             } else if sessions.is_empty() {
                 println!(
                     "No recorded activity yet.\nInteractive Claude Code sessions: saw-my-agent hook --install\nRaces record it automatically."
