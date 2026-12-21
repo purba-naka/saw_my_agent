@@ -133,12 +133,38 @@ pub enum Command {
         /// With --text, include the full input of every call.
         #[arg(long, requires = "text")]
         expand: bool,
+        /// Report hook log and quarantine sizes.
+        #[arg(long,conflicts_with_all=["prune_days","recover_prune","session","text"])]
+        storage: bool,
+        /// Preview quarantine of owned, closed hook sessions older than N days.
+        #[arg(long,conflicts_with_all=["recover_prune","session","text"],value_parser=clap::value_parser!(u64).range(1..))]
+        prune_days: Option<u64>,
+        /// Confirm quarantine using the exact preview token.
+        #[arg(long, requires_all=["prune_days","expected"])]
+        apply: bool,
+        #[arg(long, requires = "apply")]
+        expected: Option<String>,
+        /// Roll back an interrupted quarantine, never overwrite newer files.
+        #[arg(long,conflicts_with_all=["session","text"])]
+        recover_prune: bool,
     },
     /// Called by Claude Code after each tool call (record it); or set that up.
     Hook {
+        /// Inspect local and user hook configuration without modifying settings.
+        #[arg(long, conflicts_with_all = ["install", "print_config"])]
+        status: bool,
         /// Add the hook to .claude/settings.local.json in this repository.
         #[arg(long, conflicts_with = "print_config")]
         install: bool,
+        /// Preview removal of standard local saw-my-agent hooks.
+        #[arg(long, conflicts_with_all=["install","status","print_config"])]
+        uninstall: bool,
+        /// Use user settings for all Git repositories (metadata only).
+        #[arg(long, conflicts_with = "status")]
+        global: bool,
+        /// Confirm global installation or local/global removal.
+        #[arg(long, conflicts_with_all=["status","print_config"])]
+        apply: bool,
         /// Print the Claude Code settings that enable the hook.
         #[arg(long)]
         print_config: bool,

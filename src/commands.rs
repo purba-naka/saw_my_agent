@@ -408,30 +408,77 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             Ok(failed)
         }
         Command::Hook {
+            global,
             install,
+            uninstall,
+            apply,
             print_config,
+            status,
         } => {
+            if *apply && !(*uninstall || *global && *install) {
+                return Err(crate::error::Error::Usage(
+                    "--apply requires --uninstall or --install --global".into(),
+                ));
+            }
+            if *status {
+                let report = crate::activity::hook_status(&start);
+                if cli.json {
+                    print_json(&report, cli.json_envelope)?;
+                } else {
+                    println!("Claude hook configuration (not a runtime check)");
+                    println!("Local:  {}", report.local);
+                    println!("Global: {}", report.global);
+                }
+                return Ok(i32::from(
+                    report.local == "invalid" || report.global == "invalid",
+                ));
+            }
             if *print_config {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&crate::activity::hook_config())?
+                    serde_json::to_string_pretty(&crate::activity::hook_config(*global))?
                 );
-            } else if *install {
-                let repo = Repo::open(&start)?;
-                let path = repo.root().join(".claude/settings.local.json");
-                match crate::activity::install_hook(repo.root())? {
-                    crate::activity::Install::AlreadyInstalled => {
-                        println!("Hook already installed in {}", path.display())
-                    }
-                    done => println!(
-                        "Hook {} in {}.\nClaude Code now records every tool call of new sessions in this repository.\nBrowse them with: saw-my-agent activity",
-                        if done == crate::activity::Install::Created {
-                            "installed"
+            } else if *install || *uninstall {
+                let scope = if *global { "global" } else { "local" };
+                let report = if *global {
+                    crate::activity::change_global_hook(*uninstall, *apply)?
+                } else {
+                    let repo = Repo::open(&start)?;
+                    crate::activity::change_hook(&repo, *uninstall, *install || *apply)?
+                };
+                if cli.json {
+                    print_json(&report, cli.json_envelope)?;
+                } else if report.changed == 0 {
+                    println!(
+                        "{}",
+                        if *install {
+                            "Hook already installed."
                         } else {
-                            "added"
+                            "No matching hook to remove."
+                        }
+                    );
+                } else if !report.applied {
+                    println!(
+                        "Preview: {} {} {scope} hook(s). Repeat with --apply to confirm.",
+                        if *install {
+                            "install metadata-only"
+                        } else {
+                            "remove"
                         },
-                        path.display()
-                    ),
+                        report.changed
+                    );
+                } else {
+                    println!(
+                        "{} {} {scope} hook(s).",
+                        if *install { "Installed" } else { "Removed" },
+                        report.changed
+                    );
+                    if let Some(path) = report.backup {
+                        println!(
+                            "Backup: {}",
+                            crate::error::sanitize_diagnostic(&path.display().to_string(), 4096)
+                        );
+                    }
                 }
             } else {
                 // Called by Claude Code after every tool call: stay silent and never
@@ -442,7 +489,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 let mut stdin = std::io::stdin().lock();
                 let _ = (&mut stdin).take(8 * 1024 * 1024).read_to_end(&mut payload);
                 let _ = std::io::copy(&mut stdin, &mut std::io::sink());
-                let _ = crate::activity::record_hook(&payload, &start);
+                let _ = crate::activity::record_scoped_hook(&payload, &start, *global);
             }
             Ok(0)
         }
@@ -450,16 +497,25 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             session,
             text,
             expand,
+            storage,
+            prune_days,
+            apply,
+            expected,
+            recover_prune,
         } => {
             let repo = Repo::open(&start)?;
-            let reload = || {
-                let mut sessions = crate::activity::discover(&repo)?;
-                if let Some(q) = session {
-                    let q = q.to_lowercase();
-                    sessions.retain(|s| s.label.to_lowercase().contains(&q));
-                }
-                Ok(sessions)
-            };
+            if *storage || prune_days.is_some() || *recover_prune {
+                let report = crate::retention::run(
+                    &repo,
+                    *prune_days,
+                    *apply,
+                    *recover_prune,
+                    expected.as_deref(),
+                )?;
+                print_json(&report, cli.json_envelope)?;
+                return Ok(0);
+            }
+            let reload = || crate::activity::discover_matching(&repo, session.as_deref());
             let sessions = reload()?;
             if cli.json {
                 print_json(&sessions, cli.json_envelope)?;
@@ -482,7 +538,6 @@ fn dispatch(cli: &Cli) -> Result<i32> {
         }
         Command::Guard { command, timeout } => {
             let repo = Repo::open(&start)?;
-            let _lock = Lock::acquire(repo.saw_dir())?;
             let report = guard::execute(
                 &repo,
                 &start,

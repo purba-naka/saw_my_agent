@@ -152,18 +152,37 @@ fn wrap(text: &str, width: usize, out: &mut Vec<String>) {
     }
 }
 
+fn state(e: &Entry) -> &str {
+    match e.state.as_deref() {
+        Some(s @ ("running" | "success" | "failed" | "interrupted" | "conflict")) => s,
+        None if e.ok == Some(true) => "success",
+        None if e.ok == Some(false) => "failed",
+        _ => "unknown",
+    }
+}
+
+fn duration(e: &Entry) -> Option<u64> {
+    if state(e) != "running" {
+        return e.duration_ms;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    (now.as_millis() as u64).checked_sub(e.ts_ms)
+}
+
 fn columns(width: usize, row: Option<(&Entry, bool)>, root: &std::path::Path) -> Line<'static> {
     let mut cells = Vec::new();
     let wide = width >= 72;
     let tool_width = if wide { 16 } else { (width / 4).min(12) };
-    let duration = width >= 48;
+    let show_duration = width >= 48;
     let mut fields = vec![
         (2, ""),
         (if wide { 8 } else { 0 }, "TIME UTC"),
-        (if wide { 9 } else { 1 }, if wide { "STATUS" } else { "S" }),
+        (if wide { 11 } else { 1 }, if wide { "STATUS" } else { "S" }),
         (tool_width, "TOOL"),
         (0, "TARGET / ACTION"),
-        (if duration { 9 } else { 0 }, "DURATION"),
+        (if show_duration { 9 } else { 0 }, "DURATION"),
     ];
     let used: usize = fields.iter().filter(|f| f.0 > 0).map(|f| f.0 + 3).sum();
     fields[4].0 = width.saturating_sub(used);
@@ -172,10 +191,13 @@ fn columns(width: usize, row: Option<(&Entry, bool)>, root: &std::path::Path) ->
         .map(|(_, label)| (label.to_string(), Color::LightCyan))
         .collect();
     if let Some((e, open)) = row {
-        let (status, color) = match e.ok {
-            Some(true) => (if wide { "✓ SUCCESS" } else { "✓" }, Color::Green),
-            Some(false) => (if wide { "✗ FAILED" } else { "✗" }, Color::LightRed),
-            None => (if wide { "? UNKNOWN" } else { "?" }, Color::Yellow),
+        let (status, color) = match state(e) {
+            "running" => (if wide { "▶ RUNNING" } else { "▶" }, Color::Cyan),
+            "interrupted" => (if wide { "INTERRUPTED" } else { "!" }, Color::Yellow),
+            "conflict" => (if wide { "CONFLICT" } else { "≠" }, Color::LightRed),
+            "success" => (if wide { "✓ SUCCESS" } else { "✓" }, Color::Green),
+            "failed" => (if wide { "✗ FAILED" } else { "✗" }, Color::LightRed),
+            _ => (if wide { "? UNKNOWN" } else { "?" }, Color::Yellow),
         };
         let tool_color = match e.tool.as_str() {
             _ if is_mcp(&e.tool) => Color::Cyan,
@@ -219,7 +241,7 @@ fn columns(width: usize, row: Option<(&Entry, bool)>, root: &std::path::Path) ->
                 tool_color,
             ),
             (clean(&target).replace('\n', " "), Color::White),
-            (e.duration_ms.map_or("—".into(), fmt_duration), Color::Gray),
+            (duration(e).map_or("—".into(), fmt_duration), Color::Gray),
         ];
     }
     for ((n, _), (value, color)) in fields.into_iter().zip(values) {
@@ -236,18 +258,14 @@ fn columns(width: usize, row: Option<(&Entry, bool)>, root: &std::path::Path) ->
 
 fn detail_lines(e: &Entry, width: usize) -> Vec<String> {
     let mut out = Vec::new();
-    let status = match e.ok {
-        Some(true) => "ok",
-        Some(false) => "failed",
-        None => "unknown",
-    };
+    let status = state(e);
     let mut head = vec![
         format!("tool: {}", display_tool(&e.tool)),
         format!("full name: {}", clean(&e.tool)),
         format!("status: {status}"),
         format!(
             "duration: {}",
-            e.duration_ms.map_or("unknown".to_string(), fmt_duration)
+            duration(e).map_or("unknown".to_string(), fmt_duration)
         ),
         format!("time: {}", utc(e.ts_ms / 1000)),
         format!("subagent: {}", if e.subagent { "yes" } else { "no" }),
@@ -319,7 +337,7 @@ impl App {
         if self.mcp_only && !is_mcp(&e.tool) {
             return false;
         }
-        if self.failed_only && e.ok != Some(false) {
+        if self.failed_only && state(e) != "failed" {
             return false;
         }
         if self.filter.is_empty() {
@@ -349,7 +367,7 @@ impl App {
             let open = self.open_sessions.contains(&si);
             let failed = vis
                 .iter()
-                .filter(|&&i| s.entries[i].ok == Some(false))
+                .filter(|&&i| state(&s.entries[i]) == "failed")
                 .count();
             let mcp = vis.iter().filter(|&&i| is_mcp(&s.entries[i].tool)).count();
             let mut spans = vec![
@@ -622,6 +640,26 @@ impl App {
             .map(|(i, s)| (&s.label, i))
             .collect();
         let remap = |i: usize| positions.get(&self.sessions[i].label).copied();
+        let remap_entry = |i: usize, j: usize| {
+            let new_i = remap(i)?;
+            let old = &self.sessions[i].entries[j];
+            let entries = &next[new_i].entries;
+            let new_j = if let Some(id) = &old.call_id {
+                entries.iter().position(|e| {
+                    e.call_id.as_ref() == Some(id)
+                        && e.agent_id == old.agent_id
+                        && e.guard_id == old.guard_id
+                })?
+            } else {
+                // Legacy rows have no ID; prefer their original slot for identical records.
+                if entries.get(j) == Some(old) {
+                    j
+                } else {
+                    entries.iter().position(|e| e == old)?
+                }
+            };
+            Some((new_i, new_j))
+        };
         self.open_sessions = self
             .open_sessions
             .iter()
@@ -630,14 +668,21 @@ impl App {
         self.open_entries = self
             .open_entries
             .iter()
-            .filter_map(|&(i, j)| Some((remap(i)?, j)))
+            .filter_map(|&(i, j)| remap_entry(i, j))
             .collect();
         for (i, s) in next.iter().enumerate() {
             if !self.sessions.iter().any(|old| old.label == s.label) {
                 self.open_sessions.insert(i);
             }
         }
-        let anchor = selected.and_then(|r| Some((r.kind, remap(r.session)?, r.entry)));
+        let anchor = selected.and_then(|r| {
+            if r.kind != RowKind::Session
+                && let Some((i, j)) = remap_entry(r.session, r.entry)
+            {
+                return Some((r.kind, i, j));
+            }
+            Some((RowKind::Session, remap(r.session)?, 0))
+        });
         self.sessions = next;
         if let Some((kind, i, j)) = anchor {
             self.select_key(kind, i, j);
@@ -659,18 +704,23 @@ impl App {
     fn header(&self) -> Line<'static> {
         let calls: usize = self.sessions.iter().map(|s| s.entries.len()).sum();
         let all = || self.sessions.iter().flat_map(|s| s.entries.iter());
-        let failed = all().filter(|e| e.ok == Some(false)).count();
+        let failed = all().filter(|e| state(e) == "failed").count();
         let mcp = all().filter(|e| is_mcp(&e.tool)).count();
-        let success = all().filter(|e| e.ok == Some(true)).count();
+        let success = all().filter(|e| state(e) == "success").count();
+        let running = all().filter(|e| state(e) == "running").count();
         let mut spans = vec![
             Span::styled(
-                if self.stale { " STALE " } else { " LIVE " },
+                if self.stale {
+                    " STALE: refresh failed "
+                } else {
+                    " LIVE "
+                },
                 Style::default()
                     .bg(if self.stale { Color::Red } else { Color::Cyan })
                     .fg(Color::Black),
             ),
             Span::raw(format!(
-                "  {} sessions   {calls} calls   ",
+                "  {} sessions   {calls} calls   {running} running   ",
                 self.sessions.len()
             )),
             Span::styled(
@@ -851,22 +901,29 @@ pub fn run(
 ) -> Result<()> {
     let mut app = App::new(sessions);
     app.root = root.to_owned();
-    let prev = Arc::new(std::panic::take_hook());
-    let for_hook = Arc::clone(&prev);
-    std::panic::set_hook(Box::new(move |info| {
-        restore_terminal();
-        for_hook(info);
-    }));
-    let result = (|| {
+    with_terminal_hook(restore_terminal, || {
         let _guard =
             TerminalGuard::enter().map_err(|e| Error::io("starting the terminal UI", e))?;
         let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))
             .map_err(|e| Error::io("starting the terminal UI", e))?;
         event_loop(&mut app, &mut terminal, reload).map_err(|e| Error::io("terminal UI", e))
-    })();
-    let _ = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| prev(info)));
-    result
+    })
+}
+
+fn with_terminal_hook(cleanup: fn(), run: impl FnOnce() -> Result<()>) -> Result<()> {
+    use std::panic;
+
+    let prev = Arc::new(panic::take_hook());
+    let for_hook = Arc::clone(&prev);
+    panic::set_hook(Box::new(move |info| {
+        cleanup();
+        for_hook(info);
+    }));
+    // set_hook cannot run during unwinding. Restore before propagating the panic.
+    let result = panic::catch_unwind(panic::AssertUnwindSafe(run));
+    drop(panic::take_hook());
+    panic::set_hook(Arc::into_inner(prev).expect("temporary hook was dropped"));
+    result.unwrap_or_else(|payload| panic::resume_unwind(payload))
 }
 
 #[cfg(test)]
@@ -876,6 +933,44 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use serde_json::json;
+
+    #[test]
+    fn restores_hook_after_unwind() {
+        use std::panic;
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+        // Panic hooks are process-wide; isolate both the hook and the probe panic.
+        const CHILD: &str = "SMA_TUI_HOOK_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tui::tests::restores_hook_after_unwind"])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        static CLEANUPS: AtomicUsize = AtomicUsize::new(0);
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        panic::set_hook(Box::new(|_| {
+            CALLS.fetch_add(1, SeqCst);
+        }));
+        let result = panic::catch_unwind(|| {
+            with_terminal_hook(
+                || {
+                    CLEANUPS.fetch_add(1, SeqCst);
+                },
+                || panic!("UI panic"),
+            )
+        });
+        assert!(result.is_err());
+        assert_eq!(CLEANUPS.load(SeqCst), 1);
+        assert_eq!(CALLS.load(SeqCst), 1);
+        let _ = panic::catch_unwind(|| panic!("probe"));
+        assert_eq!(CLEANUPS.load(SeqCst), 1);
+        assert_eq!(CALLS.load(SeqCst), 2);
+    }
 
     fn entry(tool: &str, input: serde_json::Value, ok: Option<bool>) -> Entry {
         Entry {
@@ -887,6 +982,10 @@ mod tests {
             duration_ms: Some(1500),
             error: None,
             subagent: false,
+            state: None,
+            call_id: None,
+            agent_id: None,
+            guard_id: None,
         }
     }
 
@@ -895,6 +994,8 @@ mod tests {
         bad.error = Some("boom \u{1b}[31mred".into());
         vec![
             Session {
+                ended_ms: None,
+                lifecycle: vec![],
                 source: Source::Hook,
                 label: "hook abc".into(),
                 started_ms: 1_700_000_000_000,
@@ -911,6 +1012,8 @@ mod tests {
                 unreadable_lines: 0,
             },
             Session {
+                ended_ms: None,
+                lifecycle: vec![],
                 source: Source::Race,
                 label: "race r/1".into(),
                 started_ms: 1_700_000_100_000,
@@ -1044,6 +1147,37 @@ mod tests {
         assert!(out.contains("No recorded activity yet"));
         assert!(out.contains("hook --install"));
         assert!(out.contains("race"));
+    }
+
+    #[test]
+    fn running_call_follows_identity_through_completion() {
+        let mut sessions = fixture();
+        let e = &mut sessions[0].entries[0];
+        e.state = Some("running".into());
+        e.call_id = Some("a".into());
+        e.ts_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            - 3000;
+        assert!(duration(e).unwrap() >= 3000);
+        let mut app = App::new(sessions.clone());
+        assert!(render(&app).contains("RUNNING"));
+        app.select_key(RowKind::Entry, 0, 0);
+        app.toggle(true);
+        app.filter = "Read".into();
+        let mut other = sessions[0].entries[0].clone();
+        other.agent_id = Some("other".into());
+        sessions[0].entries[0].state = Some("conflict".into());
+        sessions[0].entries.insert(0, other);
+        sessions.reverse();
+        app.refresh(Ok(sessions));
+        let row = app.current().unwrap();
+        assert_eq!((row.session, row.entry), (1, 1));
+        assert!(app.open_entries.contains(&(1, 1)));
+        assert_eq!(app.filter, "Read");
+        assert!(render(&app).contains("CONFLICT"));
+        assert!(app.header().to_string().contains("2 success"));
     }
 
     #[test]

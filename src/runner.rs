@@ -5,6 +5,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use std::{
     fs,
@@ -35,6 +36,8 @@ pub struct Metrics {
     pub completed: bool,
     #[serde(default)]
     pub dropped_events: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain_error: Option<String>,
 }
 
 pub fn validate(spec: &str) -> Result<()> {
@@ -97,6 +100,7 @@ pub fn run(
     events: &Path,
     limit: Duration,
     permission_mode: Option<&str>,
+    recording: activity::RecordingMode,
 ) -> Result<(Metrics, Outcome)> {
     validate(spec)?;
     if let Some(mode) = permission_mode {
@@ -119,8 +123,12 @@ pub fn run(
         .map_or((spec, None), |(a, b)| (a, Some(b)));
     let mut cmd = Command::new(name);
     crate::git::isolate_repository(&mut cmd);
-    cmd.current_dir(cwd)
-        .args(["--print", "--output-format", "stream-json", "--verbose"]);
+    cmd.env("SAW_RACE_CHILD", "1").current_dir(cwd).args([
+        "--print",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+    ]);
     if let Some(m) = model {
         cmd.args(["--model", m]);
     }
@@ -133,21 +141,123 @@ pub fn run(
         .stderr(Stdio::null());
     let mut child = Managed::spawn(&mut cmd)?;
     let stdout = child.stdout()?;
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    // Activity is an extra; failing to open its file must not fail the run.
-    let recorder = activity::Writer::create_new(&events.with_file_name("activity.jsonl"))
-        .ok()
-        .map(Recorder::new);
-    std::thread::spawn(move || {
-        let mut recorder = recorder;
-        let result = parse_with(BufReader::new(stdout), file, recorder.as_mut());
-        if let Some(r) = recorder.as_mut() {
-            r.finish();
+    prepare_pipe(&stdout).map_err(|e| Error::io("preparing agent stdout", e))?;
+    // Activity is optional; open failures must not fail the run.
+    let mut recorder = Recorder::create(&events.with_file_name("activity.jsonl"), recording);
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let reader = Interruptible {
+            stdout,
+            stop: &stop,
+        };
+        let worker = scope.spawn(move || {
+            let result = parse_with(BufReader::new(reader), file, recorder.as_mut());
+            if let Some(r) = recorder.as_mut() {
+                r.finish();
+            }
+            let _ = tx.send(result);
+        });
+        let result = child
+            .wait(Some(limit))
+            .and_then(|outcome| finish(outcome, rx, Duration::from_secs(2)));
+        // Even a wait error must release a reader stalled on an inherited pipe.
+        stop.store(true, Ordering::Relaxed);
+        let _ = worker.join(); // panic before send is reported as channel disconnect
+        result
+    })
+}
+
+struct Interruptible<'a> {
+    stdout: std::process::ChildStdout,
+    stop: &'a AtomicBool,
+}
+
+impl std::io::Read for Interruptible<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::ErrorKind;
+        while !self.stop.load(Ordering::Relaxed) {
+            match read_available(&mut self.stdout, buf) {
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                other => return other,
+            }
         }
-        let _ = tx.send(result);
-    });
-    let outcome = child.wait(Some(limit))?;
-    finish(outcome, rx, Duration::from_secs(2))
+        Err(ErrorKind::TimedOut.into())
+    }
+}
+
+#[cfg(unix)]
+fn prepare_pipe(stdout: &std::process::ChildStdout) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = stdout.as_raw_fd();
+    // SAFETY: stdout owns the live read descriptor; preserve its other flags.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn read_available(
+    stdout: &mut std::process::ChildStdout,
+    buf: &mut [u8],
+) -> std::io::Result<usize> {
+    std::io::Read::read(stdout, buf)
+}
+
+#[cfg(windows)]
+fn prepare_pipe(_: &std::process::ChildStdout) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(windows)]
+fn read_available(
+    stdout: &mut std::process::ChildStdout,
+    buf: &mut [u8],
+) -> std::io::Result<usize> {
+    use std::{io, os::windows::io::AsRawHandle, ptr::null_mut};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn PeekNamedPipe(
+            pipe: *mut std::ffi::c_void,
+            buffer: *mut std::ffi::c_void,
+            size: u32,
+            read: *mut u32,
+            available: *mut u32,
+            remaining: *mut u32,
+        ) -> i32;
+    }
+    let mut available = 0;
+    // SAFETY: stdout keeps the handle live and only the available count is requested.
+    if unsafe {
+        PeekNamedPipe(
+            stdout.as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            &mut available,
+            null_mut(),
+        )
+    } == 0
+    {
+        let error = io::Error::last_os_error();
+        return if error.kind() == io::ErrorKind::BrokenPipe {
+            Ok(0)
+        } else {
+            Err(error)
+        };
+    }
+    if available == 0 {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    // This is the sole reader, so these bytes cannot disappear before ReadFile.
+    let n = buf.len().min(available as usize);
+    io::Read::read(stdout, &mut buf[..n])
 }
 
 fn finish(
@@ -157,11 +267,21 @@ fn finish(
 ) -> Result<(Metrics, Outcome)> {
     let drain = rx
         .recv_timeout(timeout)
-        .map_err(|_| Error::Operational("Agent stream did not close; worktree retained".into()))
+        .map_err(|error| match error {
+            std::sync::mpsc::RecvTimeoutError::Timeout => {
+                Error::Operational("Agent stream did not close; worktree retained".into())
+            }
+            std::sync::mpsc::RecvTimeoutError::Disconnected => {
+                Error::Operational("Agent stream reader stopped unexpectedly".into())
+            }
+        })
         .and_then(|result| result);
     let mut metrics = match drain {
         Ok(metrics) => metrics,
-        Err(_) if outcome != Outcome::Exited(0) => Metrics::default(),
+        Err(error) if outcome != Outcome::Exited(0) => Metrics {
+            drain_error: Some(error.to_string()),
+            ..Metrics::default()
+        },
         Err(error) => return Err(error),
     };
     metrics.completed &= outcome == Outcome::Exited(0);
@@ -435,6 +555,26 @@ mod tests {
         assert_eq!(entries[0].input["command"], "npm test");
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(!raw.contains("SECRET-OUTPUT") && !raw.contains("boom"));
+        let private = dir.path().join("private.jsonl");
+        assert!(Recorder::create(&private, activity::RecordingMode::Off).is_none());
+        assert!(!private.exists());
+        let mut rec = Recorder::create(&private, activity::RecordingMode::Metadata).unwrap();
+        let mut log = Vec::new();
+        parse_with(stream.as_bytes(), &mut log, Some(&mut rec)).unwrap();
+        rec.finish();
+        let (entries, bad) = activity::load(&private).unwrap();
+        assert_eq!((entries.len(), bad), (3, 0));
+        assert!(
+            entries
+                .iter()
+                .all(|e| e.input.is_null() && e.error.is_none())
+        );
+        for text in [
+            String::from_utf8(log).unwrap(),
+            fs::read_to_string(private).unwrap(),
+        ] {
+            assert!(!text.contains("npm test") && !text.contains("SECRET-OUTPUT"));
+        }
     }
 
     #[test]
@@ -501,6 +641,12 @@ mod tests {
                 }
                 let (metrics, actual) = finish(outcome, rx, Duration::ZERO).unwrap();
                 assert_eq!(actual, outcome);
+                let message = metrics.drain_error.as_deref().unwrap();
+                assert!(message.contains(if failed {
+                    "recording event"
+                } else {
+                    "did not close"
+                }));
                 assert!(!metrics.completed);
                 assert_eq!(metrics.input_tokens, None);
             }
@@ -510,6 +656,52 @@ mod tests {
             finish(Outcome::Exited(0), rx, Duration::ZERO),
             Err(Error::Operational(_))
         ));
+    }
+
+    #[test]
+    fn stop_interrupts_an_open_idle_pipe() {
+        const CHILD: &str = "SAW_TEST_IDLE_PIPE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            std::thread::sleep(Duration::from_secs(10));
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.current_dir(dir.path())
+            .args([
+                "--exact",
+                "runner::tests::stop_interrupts_an_open_idle_pipe",
+            ])
+            .env(CHILD, "1")
+            .stdout(Stdio::piped());
+        let mut child = Managed::spawn(&mut cmd).unwrap();
+        let stdout = child.stdout().unwrap();
+        prepare_pipe(&stdout).unwrap();
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let mut reader = Interruptible {
+                stdout,
+                stop: &stop,
+            };
+            let worker = scope.spawn(move || std::io::copy(&mut reader, &mut std::io::sink()));
+            std::thread::sleep(Duration::from_millis(100));
+            stop.store(true, Ordering::Relaxed);
+            let start = std::time::Instant::now();
+            assert_eq!(
+                worker.join().unwrap().unwrap_err().kind(),
+                std::io::ErrorKind::TimedOut
+            );
+            assert!(start.elapsed() < Duration::from_secs(2));
+        });
+    }
+
+    #[test]
+    fn disconnected_reader_is_not_a_timeout() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        drop(tx);
+        let (metrics, outcome) = finish(Outcome::Exited(7), rx, Duration::ZERO).unwrap();
+        assert_eq!(outcome, Outcome::Exited(7));
+        assert!(metrics.drain_error.unwrap().contains("unexpectedly"));
     }
 
     #[test]

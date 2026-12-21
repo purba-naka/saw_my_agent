@@ -64,3 +64,11 @@ Real fixtures derived from E1 must be sanitized (paths, tool lists, signatures) 
 - Concurrent writes: OS-backed repository lock (exit 3 when held); atomic write-temp-rename for `run.json`.
 - External side effects: documented not reversible; docs warn about racing agents with real credentials.
 - Unexpected termination: recovery table in ARCHITECTURE.md; `doctor --fix`.
+
+## Activity, hooks and retention
+
+- Hook and settings tests use temporary repositories and a temporary `CLAUDE_CONFIG_DIR`; real Claude settings are never touched. Cover status per scope, preview/apply/backup/rollback, global metadata-only delivery, wrong-repository payloads and recording limits (assert absence of secret markers in persisted bytes).
+- Lifecycle tests feed sanitized fixtures (start/end, tool pre/post/failure, subagents) in shuffled, duplicated and truncated order; legacy v1 lines must still load.
+- Retention tests cover preview mismatch, ownership, linked files, interrupted batches and recovery that never overwrites newer files. Quarantine is Windows/Linux only.
+- The activity browser is exercised through `TestBackend` unit tests plus a Linux pseudo-terminal check (live append, click, terminal restore).
+- Optional manual checks with a real Claude Code use a localhost stand-in model and temporary HOME; they are not part of the automated suite.

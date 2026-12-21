@@ -512,6 +512,9 @@ fn execute_in(
             }
         }
         a.duration_ms = start.elapsed().as_millis() as u64;
+        if let Some(why) = &a.metrics.drain_error {
+            eprintln!("Attempt {n}: agent stream not fully read: {why}");
+        }
         if let Some(n_denied) = a.metrics.permission_denials.filter(|&d| d > 0) {
             eprintln!("{}", denial_warning(n, n_denied, permission_mode));
         }
@@ -587,6 +590,7 @@ fn attempt(
         &logs.join("events.jsonl"),
         timeout.unwrap_or(Duration::from_secs(900)),
         permission_mode,
+        crate::activity::RecordingMode::for_repo(&wt),
     )?;
     a.metrics = metrics;
     if let Some(status) = outcome.interruption() {

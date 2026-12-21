@@ -151,9 +151,18 @@ impl Managed {
             cancellation,
         })
     }
-    pub fn wait(mut self, limit: Option<Duration>) -> Result<Outcome> {
+    pub fn wait(self, limit: Option<Duration>) -> Result<Outcome> {
+        self.wait_inner(limit, false)
+    }
+
+    /// Guard reports shell-style signal codes; other callers require a real exit code.
+    pub(crate) fn wait_guard(self, limit: Option<Duration>) -> Result<Outcome> {
+        self.wait_inner(limit, true)
+    }
+
+    fn wait_inner(mut self, limit: Option<Duration>, shell_status: bool) -> Result<Outcome> {
         drop(self.child.stdin.take());
-        let result = self.poll(limit);
+        let result = self.poll(limit, shell_status);
         if let Err(e) = self.cleanup() {
             let error = match result {
                 Err(wait) => combined(wait, e),
@@ -166,7 +175,7 @@ impl Managed {
         }
         result.map_err(|e| Error::io("waiting for command", e))
     }
-    fn poll(&mut self, limit: Option<Duration>) -> io::Result<Outcome> {
+    fn poll(&mut self, limit: Option<Duration>, _shell_status: bool) -> io::Result<Outcome> {
         let mut delay = Duration::from_micros(250);
         loop {
             let exited = self.child.try_wait()?;
@@ -176,6 +185,13 @@ impl Managed {
                 return Ok(Outcome::TimedOut);
             }
             if let Some(status) = exited {
+                #[cfg(unix)]
+                if _shell_status {
+                    use std::os::unix::process::ExitStatusExt;
+                    if let Some(signal) = status.signal() {
+                        return Ok(Outcome::Exited(128 + signal));
+                    }
+                }
                 return status.code().map(Outcome::Exited).ok_or_else(|| {
                     io::Error::other(format!("command terminated without exit code: {status}"))
                 });

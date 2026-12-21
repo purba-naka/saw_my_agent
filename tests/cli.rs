@@ -1109,6 +1109,440 @@ fn run_with_stdin(dir: &Path, args: &[&str], input: &[u8]) -> Output {
 }
 
 #[test]
+fn retention_requires_a_current_preview_and_preserves_evidence() {
+    let t = TempRepo::new();
+    let query = |args: &[&str]| -> Value {
+        let out = run(t.path(), args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    assert_eq!(query(&["--json", "activity", "--storage"])["logs"], 0);
+    assert!(!t.path().join(".git/saw").exists());
+    let data = concat!(
+        r#"{"v":2,"event":"SessionStart","session_id":"old","ts_ms":1}"#,
+        "\n",
+        r#"{"v":2,"event":"SessionEnd","session_id":"old","ts_ms":2}"#,
+        "\n"
+    );
+    t.write(".git/saw/activity/old.jsonl", data);
+    t.write(".git/saw/activity/old.owner", "old");
+    t.write(".git/saw/activity/foreign.jsonl", data);
+    let plan = query(&["--json", "activity", "--prune-days", "30"]);
+    assert_eq!(plan["eligible"], serde_json::json!(["old"]));
+    assert_eq!(t.read(".git/saw/activity/old.jsonl"), data.as_bytes());
+    let token = plan["preview_token"].as_str().unwrap();
+    assert!(
+        !run(t.path(), &["activity", "--prune-days", "30", "--apply"])
+            .status
+            .success()
+    );
+    let applied = query(&[
+        "--json",
+        "activity",
+        "--prune-days",
+        "30",
+        "--apply",
+        "--expected",
+        token,
+    ]);
+    assert_eq!(applied["freed_bytes"], 0);
+    assert_eq!(
+        t.read(&format!(".git/saw/activity/quarantine/{token}/old.jsonl")),
+        data.as_bytes()
+    );
+    assert_eq!(t.read(".git/saw/activity/foreign.jsonl"), data.as_bytes());
+}
+
+#[test]
+fn hook_routing_ignores_other_repos_partial_local_and_pending_recovery() {
+    let t = TempRepo::new();
+    let other = TempRepo::new();
+    let send = |args: &[&str], v: Value| {
+        let out = run_with_stdin(t.path(), args, v.to_string().as_bytes());
+        assert!(out.status.success() && out.stdout.is_empty() && out.stderr.is_empty());
+    };
+    let event = |name: &str, cwd: &Path| serde_json::json!({"session_id":"route","hook_event_name":name,"cwd":cwd,"tool_name":"Read","tool_use_id":"c1","tool_input":{"file_path":"PRIVATE"}});
+    send(&["hook"], event("PreToolUse", other.path()));
+    assert!(!t.path().join(".git/saw/activity").exists());
+    assert!(!other.path().join(".git/saw/activity").exists());
+
+    let mut local: Value =
+        serde_json::from_slice(&run(t.path(), &["hook", "--print-config"]).stdout).unwrap();
+    for name in [
+        "SessionStart",
+        "SessionEnd",
+        "SubagentStart",
+        "SubagentStop",
+        "PreToolUse",
+    ] {
+        local["hooks"].as_object_mut().unwrap().remove(name);
+    }
+    t.write(".claude/settings.local.json", local.to_string());
+    send(&["hook", "--global"], event("SessionStart", t.path()));
+    send(&["hook", "--global"], event("PostToolUse", t.path()));
+    let log = String::from_utf8(t.read(".git/saw/activity/route.jsonl")).unwrap();
+    assert_eq!(log.lines().count(), 1, "{log}");
+    assert!(log.contains("SessionStart") && !log.contains("PRIVATE"));
+
+    t.write(".git/saw/activity/quarantine/pending/manifest", "{}");
+    send(&["hook"], event("PostToolUse", t.path()));
+    assert_eq!(
+        String::from_utf8(t.read(".git/saw/activity/route.jsonl")).unwrap(),
+        log
+    );
+}
+
+#[test]
+fn lifecycle_fixture_pairs_calls_and_preserves_legacy_records() {
+    let t = TempRepo::new();
+    let send = |line: &str| {
+        let result = run_with_stdin(t.path(), &["hook"], line.as_bytes());
+        assert!(result.status.success() && result.stdout.is_empty() && result.stderr.is_empty());
+    };
+    let fixture = [
+        r#"{"session_id":"life","hook_event_name":"SessionStart","system":"PRIVATE","transcript_path":"PRIVATE"}"#,
+        r#"{"session_id":"life","hook_event_name":"SubagentStart","agent_id":"a","agent_type":"Explore"}"#,
+        r#"{"session_id":"life","hook_event_name":"PreToolUse","agent_id":"a","tool_use_id":"id_1","tool_name":"Read","tool_input":{"file_path":"a"}}"#,
+        r#"{"session_id":"life","hook_event_name":"PostToolUse","agent_id":"a","tool_use_id":"id_1","tool_name":"Read","tool_response":"PRIVATE","duration_ms":21}"#,
+        r#"{"session_id":"life","hook_event_name":"SubagentStop","agent_id":"a","last_assistant_message":"PRIVATE"}"#,
+        r#"{"session_id":"life","hook_event_name":"PostToolUseFailure","tool_use_id":"id_2","tool_name":"Write","is_interrupt":true}"#,
+        r#"{"session_id":"life","hook_event_name":"SessionEnd","reason":"PRIVATE"}"#,
+    ];
+    let session = || -> Value {
+        let out = run(t.path(), &["--json", "activity", "life"]);
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()[0].clone()
+    };
+    for line in &fixture[..3] {
+        send(line);
+    }
+    assert_eq!(session()["entries"][0]["state"], "running");
+    send(fixture[3]);
+    send(fixture[3]);
+    send(fixture[2]);
+    send(fixture[4]);
+    send(fixture[5]);
+    send(
+        r#"{"session_id":"life","hook_event_name":"PreToolUse","tool_name":"Edit","tool_use_id":"id_3"}"#,
+    );
+    send(r#"{"session_id":"life","hook_event_name":"Future","secret":"PRIVATE"}"#);
+    send(fixture[6]);
+    let s = session();
+    assert_eq!(s["entries"].as_array().unwrap().len(), 3);
+    assert_eq!(s["entries"][0]["state"], "success");
+    assert_eq!(s["entries"][0]["duration_ms"], 21);
+    assert_eq!(s["entries"][1]["state"], "interrupted");
+    assert_eq!(s["entries"][2]["state"], "unknown");
+    assert_eq!(s["lifecycle"].as_array().unwrap().len(), 4);
+    assert!(s["ended_ms"].is_number());
+    let log = String::from_utf8(t.read(".git/saw/activity/life.jsonl")).unwrap();
+    assert!(!log.contains("PRIVATE"));
+    assert_eq!(t.read(".git/saw/activity/life.owner"), b"life");
+    t.write(
+        ".git/saw/activity/life.jsonl",
+        format!(
+            "{log}{}\n{}\n",
+            r#"{"v":1,"ts_ms":10,"tool":"Old","input":{}}"#, r#"{"v":2,"event":"NewKind"}"#
+        ),
+    );
+    assert_eq!(session()["entries"][3]["tool"], "Old");
+    assert_eq!(session()["unreadable_lines"], 0);
+}
+
+#[test]
+fn hook_policy_limits_new_records_before_export() {
+    let t = TempRepo::new();
+    let dir = t.path().join(".git/saw");
+    std::fs::create_dir_all(&dir).unwrap();
+    let payload = serde_json::json!({"session_id":"privacy","hook_event_name":"PostToolUseFailure","tool_name":"Read","tool_input":{"file_path":format!("SECRET-INPUT{}TAIL", "中".repeat(1200))},"error":"SECRET-ERROR","tool_response":"SECRET-OUTPUT","system":"SECRET-INIT"});
+    let record = |mode: &str, env: &str| {
+        use std::io::Write;
+        std::fs::write(dir.join("recording-mode"), mode).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_saw-my-agent"))
+            .current_dir(t.path())
+            .arg("hook")
+            .env("SAW_RECORDING_MODE", env)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+    };
+    for (mode, limit) in [
+        ("off", "full"),
+        ("full", "off"),
+        ("broken", "full"),
+        ("full", "bad"),
+    ] {
+        record(mode, limit);
+    }
+    assert!(!dir.join("activity").exists());
+    record("metadata\r\n", "full");
+    let path = dir.join("activity/privacy.jsonl");
+    for output in [
+        std::fs::read_to_string(&path).unwrap(),
+        stdout(&run(t.path(), &["--json", "activity"])),
+        stdout(&run(t.path(), &["activity", "--text", "--expand"])),
+    ] {
+        assert!(output.contains("Read") && !output.contains("SECRET-"));
+    }
+    record("full", "preview");
+    record("full", "full");
+    let raw = std::fs::read_to_string(path).unwrap();
+    let entries: Vec<Value> = raw
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0]["ok"], false);
+    assert!(entries[0]["input"].is_null());
+    assert!(entries[1]["input"]["preview"].as_str().unwrap().len() <= 2048);
+    assert!(!entries[1].to_string().contains("TAIL") && entries[1]["error"].is_null());
+    assert_eq!(entries[2]["input"], payload["tool_input"]);
+    assert_eq!(entries[2]["error"], "SECRET-ERROR");
+    assert!(!raw.contains("SECRET-OUTPUT") && !raw.contains("SECRET-INIT"));
+}
+
+#[test]
+fn hook_status_is_read_only_and_reports_scopes_independently() {
+    let repo = TempRepo::new();
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join("Claude Settings");
+    let status = |cwd: &Path, flags: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_saw-my-agent"))
+            .current_dir(cwd)
+            .env("GIT_CEILING_DIRECTORIES", cwd.parent().unwrap())
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("CLAUDE_CONFIG_DIR", &dir)
+            .args(["hook", "--status"])
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    let report = |cwd: &Path| {
+        let out = status(cwd, &["--json"]);
+        assert!(out.status.success());
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    assert_eq!(
+        report(repo.path()),
+        serde_json::json!({"local":"absent","global":"absent"})
+    );
+    assert!(
+        !dir.exists()
+            && !repo.path().join(".claude").exists()
+            && !repo.path().join(".git/saw").exists()
+    );
+    assert_eq!(report(home.path())["local"], "unavailable");
+    let config = stdout(&run(repo.path(), &["hook", "--print-config"]));
+    let gconfig = stdout(&run(repo.path(), &["hook", "--print-config", "--global"]));
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("settings.json");
+    std::fs::write(&file, &config).unwrap();
+    assert_eq!(report(repo.path())["global"], "wrong_scope");
+    std::fs::write(&file, &gconfig).unwrap();
+    assert_eq!(report(repo.path())["global"], "installed");
+    repo.write(".claude/settings.local.json", &config);
+    let out = status(repo.path(), &["--json", "--json-envelope"]);
+    let envelope: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        envelope["data"],
+        serde_json::json!({"local":"installed","global":"installed"})
+    );
+    let mut restricted: Value = serde_json::from_str(&gconfig).unwrap();
+    restricted["hooks"]["PostToolUse"][0]["matcher"] = "Bash".into();
+    std::fs::write(&file, restricted.to_string()).unwrap();
+    assert_eq!(report(repo.path())["global"], "partial");
+    restricted["hooks"]["PostToolUseFailure"][0]["hooks"][0]["command"] = "PRIVATE-COMMAND".into();
+    std::fs::write(&file, restricted.to_string()).unwrap();
+    let text = stdout(&status(repo.path(), &[]));
+    assert!(text.contains("partial") && !text.contains("PRIVATE-COMMAND"));
+    for bad in [
+        "PRIVATE-COMMAND",
+        r#"{"hooks":[]}"#,
+        r#"{"hooks":{"PostToolUse":false}}"#,
+    ] {
+        std::fs::write(&file, bad).unwrap();
+        let out = status(repo.path(), &["--json"]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(
+            stdout(&out).contains("invalid")
+                && !stdout(&out).contains("PRIVATE-COMMAND")
+                && out.stderr.is_empty()
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), bad);
+    }
+    for flag in ["--install", "--print-config"] {
+        assert_eq!(status(repo.path(), &[flag]).status.code(), Some(2));
+    }
+}
+
+#[test]
+fn global_hook_preview_apply_and_delivery_are_scoped() {
+    use std::io::Write;
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("user settings");
+    let file = config.join("settings.json");
+    let repo = TempRepo::new();
+    let cmd = |cwd: &Path| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_saw-my-agent"));
+        c.current_dir(cwd)
+            .env("CLAUDE_CONFIG_DIR", &config)
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("GIT_CEILING_DIRECTORIES", cwd.parent().unwrap())
+            .env_remove("SAW_RACE_CHILD")
+            .env_remove("SAW_RECORDING_MODE");
+        c
+    };
+    let manage = |action: &str, apply: bool| {
+        let mut c = cmd(home.path());
+        c.args(["--json", "hook", action, "--global"]);
+        if apply {
+            c.arg("--apply");
+        }
+        let out = c.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    assert_eq!(manage("--install", false)["applied"], false);
+    assert!(!config.exists());
+    std::fs::create_dir(&config).unwrap();
+    let original = r#"{"model":"haiku"}"#;
+    std::fs::write(&file, original).unwrap();
+    let report = manage("--install", true);
+    assert_eq!(
+        std::fs::read_to_string(report["backup"].as_str().unwrap()).unwrap(),
+        original
+    );
+    assert_eq!(manage("--install", true)["changed"], 0);
+    let installed = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(installed.matches("saw-my-agent hook --global").count(), 7);
+    let status = cmd(repo.path())
+        .args(["--json", "hook", "--status"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&status.stdout).unwrap()["global"],
+        "installed"
+    );
+    let log = repo.path().join(".git/saw/activity/global.jsonl");
+    let deliver = |cwd: &Path, global: bool, race: bool| {
+        let mut c = cmd(cwd);
+        c.arg("hook");
+        if global {
+            c.arg("--global");
+        }
+        if race {
+            c.env("SAW_RACE_CHILD", "1");
+        }
+        let mut child = c
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let v = serde_json::json!({"cwd":repo.path(),"session_id":"global","hook_event_name":"PostToolUseFailure","tool_name":"Read","tool_input":{"file_path":"SECRET-PATH"},"error":"SECRET-ERROR"});
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(v.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success() && out.stdout.is_empty() && out.stderr.is_empty());
+    };
+    deliver(home.path(), true, false);
+    deliver(repo.path(), true, true);
+    deliver(repo.path(), false, true);
+    assert!(!log.exists());
+    repo.write(".git/saw/recording-mode", "off");
+    deliver(repo.path(), true, false);
+    assert!(!log.exists());
+    repo.write(".git/saw/recording-mode", "full");
+    deliver(repo.path(), true, false);
+    let data = std::fs::read_to_string(&log).unwrap();
+    assert!(data.contains("Read") && !data.contains("SECRET-"));
+    assert!(run(repo.path(), &["hook", "--install"]).status.success());
+    deliver(repo.path(), true, false);
+    deliver(repo.path(), false, false);
+    let data = std::fs::read_to_string(log).unwrap();
+    assert_eq!(data.lines().count(), 2);
+    assert_eq!(data.matches("SECRET-PATH").count(), 1);
+    assert_eq!(manage("--uninstall", false)["changed"], 7);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), installed);
+    assert_eq!(manage("--uninstall", true)["applied"], true);
+    assert_eq!(manage("--uninstall", true)["changed"], 0);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(file).unwrap()).unwrap(),
+        serde_json::json!({"model":"haiku"})
+    );
+}
+
+#[test]
+fn hook_uninstall_previews_backs_up_and_preserves_other_handlers() {
+    let t = TempRepo::new();
+    let path = ".claude/settings.local.json";
+    let preview = ["hook", "--uninstall"];
+    let apply = ["--json", "hook", "--uninstall", "--apply"];
+    assert!(run(t.path(), &preview).status.success());
+    assert!(!t.path().join(".claude").exists());
+    assert_eq!(run(t.path(), &["hook", "--apply"]).status.code(), Some(2));
+    assert_eq!(
+        run(t.path(), &["hook", "--uninstall", "--install"])
+            .status
+            .code(),
+        Some(2)
+    );
+    let mut config: Value =
+        serde_json::from_slice(&run(t.path(), &["hook", "--print-config"]).stdout).unwrap();
+    let other = serde_json::json!({"type":"command","command":"PRIVATE-COMMAND"});
+    config["model"] = "haiku".into();
+    config["hooks"]["PostToolUse"][0]["hooks"]
+        .as_array_mut()
+        .unwrap()
+        .push(other.clone());
+    let original = config.to_string();
+    t.write(path, &original);
+    let out = run(t.path(), &preview);
+    assert!(out.status.success() && stdout(&out).contains("--apply"));
+    assert_eq!(t.read(path), original.as_bytes());
+    assert!(!t.path().join(".git/saw").exists());
+    let out = run(t.path(), &apply);
+    assert!(out.status.success() && !stdout(&out).contains("PRIVATE-COMMAND"));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["changed"], 7);
+    let backup = Path::new(report["backup"].as_str().unwrap());
+    assert_eq!(std::fs::read(backup).unwrap(), original.as_bytes());
+    let new = t.read(path);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&new).unwrap(),
+        serde_json::json!({"model":"haiku","hooks":{"PostToolUse":[{"hooks":[other]}]}})
+    );
+    let again: Value = serde_json::from_slice(&run(t.path(), &apply).stdout).unwrap();
+    assert_eq!(again["changed"], 0);
+    assert!(again["backup"].is_null());
+    assert_eq!(t.read(path), new);
+    config["hooks"]["PostToolUse"][0]["matcher"] = "Edit".into();
+    t.write(path, config.to_string());
+    assert_eq!(run(t.path(), &apply).status.code(), Some(1));
+    assert_eq!(t.read(path), config.to_string().as_bytes());
+}
+
+#[test]
 fn hook_install_adds_the_claude_hook_and_keeps_other_settings() {
     let t = TempRepo::new();
     t.write("a", "1");

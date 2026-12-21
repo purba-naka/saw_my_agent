@@ -1,5 +1,8 @@
-use std::path::Path;
+use std::fs::{self, File, TryLockError};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
@@ -10,11 +13,123 @@ use crate::store::Repo;
 
 #[derive(Debug, Serialize)]
 pub struct GuardReport {
+    pub guard_id: String,
     pub before: Snapshot,
     pub after: Snapshot,
     pub changes: Vec<Change>,
     pub exit_code: i32,
     pub outcome: crate::process::Outcome,
+}
+
+const GUARD_ENV: &str = "SAW_GUARD_ID";
+
+#[derive(Serialize, serde::Deserialize)]
+struct Manifest {
+    guard_id: String,
+    before: String,
+    after: Option<String>,
+}
+
+fn check_dir(path: &Path) -> io::Result<()> {
+    let meta = path.symlink_metadata()?;
+    if !meta.is_dir() || crate::doctor::is_link(&meta) {
+        return Err(io::Error::other("unsafe guard directory"));
+    }
+    Ok(())
+}
+
+fn guard_dir(repo: &Repo, id: &str) -> io::Result<PathBuf> {
+    if !id
+        .strip_prefix('g')
+        .is_some_and(|n| n.parse::<u128>().is_ok_and(|v| v.to_string() == n))
+    {
+        return Err(io::Error::other("invalid guard id"));
+    }
+    check_dir(repo.saw_dir())?;
+    let guards = repo.saw_dir().join("guards");
+    check_dir(&guards)?;
+    Ok(guards.join(id))
+}
+
+impl Manifest {
+    fn start(repo: &Repo, before: &Snapshot) -> io::Result<(Self, File)> {
+        check_dir(repo.saw_dir())?;
+        let guards = repo.saw_dir().join("guards");
+        match fs::create_dir(&guards) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
+        let mut serial = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_nanos();
+        loop {
+            let guard_id = format!("g{serial}");
+            let dir = guard_dir(repo, &guard_id)?;
+            match fs::create_dir(&dir) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    serial += 1;
+                    continue;
+                }
+                result => result?,
+            }
+            let manifest = Self {
+                guard_id,
+                before: before.id.clone(),
+                after: None,
+            };
+            manifest.save(repo)?;
+            let active = File::create_new(dir.join("active.lock"))?;
+            active.try_lock().map_err(io::Error::from)?;
+            return Ok((manifest, active));
+        }
+    }
+
+    fn save(&self, repo: &Repo) -> io::Result<()> {
+        // The child may have replaced a directory while it ran.
+        let dir = guard_dir(repo, &self.guard_id)?;
+        check_dir(&dir)?;
+        let temp = dir.join("guard.tmp");
+        File::create_new(&temp)?.write_all(&serde_json::to_vec(self)?)?;
+        fs::rename(temp, dir.join("guard.json"))
+    }
+}
+
+fn regular_file(path: &Path) -> Option<File> {
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || crate::doctor::is_link(&meta) {
+        return None;
+    }
+    File::open(path).ok()
+}
+
+fn active_guard(repo: &Repo, id: &str) -> Option<String> {
+    let dir = guard_dir(repo, id).ok()?;
+    check_dir(&dir).ok()?;
+    let file = regular_file(&dir.join("guard.json"))?;
+    let mut data = Vec::new();
+    file.take(1025).read_to_end(&mut data).ok()?;
+    if data.len() > 1024 {
+        return None;
+    }
+    let manifest: Manifest = serde_json::from_slice(&data).ok()?;
+    if manifest.guard_id != id
+        || manifest.after.is_some()
+        || !matches!(manifest.before.len(), 40 | 64)
+        || !manifest.before.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    // Shared probes never block one another, even on an abandoned manifest.
+    let lock = regular_file(&dir.join("active.lock"))?;
+    match lock.try_lock_shared() {
+        Err(TryLockError::WouldBlock) => Some(manifest.guard_id),
+        _ => None,
+    }
+}
+
+pub(crate) fn current_guard_id(repo: &Repo) -> Option<String> {
+    active_guard(repo, &std::env::var(GUARD_ENV).ok()?)
 }
 
 const BEFORE: &str = "saw snapshot: guard before";
@@ -91,6 +206,7 @@ pub(crate) fn execute(
     limit: Option<std::time::Duration>,
     json: bool,
 ) -> Result<GuardReport> {
+    let _lock = crate::lock::Lock::acquire(repo.saw_dir())?;
     let (program, args) = command
         .split_first()
         .ok_or_else(|| Error::Usage("guard needs a command after --".into()))?;
@@ -116,21 +232,40 @@ pub(crate) fn execute(
         source: Box::new(source),
     };
     let mut cmd = Command::new(program);
-    cmd.args(args).current_dir(cwd);
+    let (mut manifest, active) = Manifest::start(repo, &before).map_err(|e| {
+        failure(
+            "guard manifest",
+            None,
+            Error::io("starting guard manifest", e),
+        )
+    })?;
+    cmd.args(args)
+        .current_dir(cwd)
+        .env(GUARD_ENV, &manifest.guard_id);
     if json {
         cmd.stdout(std::io::stderr());
     }
     let status = crate::process::Managed::spawn(&mut cmd)
         .map_err(|e| failure("spawn", None, e))?
-        .wait(limit)
+        .wait_guard(limit)
         .map_err(|e| failure("wait", None, e))?;
+    drop(active);
     let after = crate::workspace::failpoint("guard-after")
         .and_then(|()| snapshot::create(repo, Some(&format!("guard after {}", before.id))))
         .map_err(|e| failure("after snapshot", Some(status), e))?
         .snapshot;
+    manifest.after = Some(after.id.clone());
+    manifest.save(repo).map_err(|e| {
+        failure(
+            "guard manifest",
+            Some(status),
+            Error::io("finishing guard manifest", e),
+        )
+    })?;
     let changes = diff::diff_trees(repo.git(), &before.tree, &after.tree)
         .map_err(|e| failure("diff", Some(status), e))?;
     Ok(GuardReport {
+        guard_id: manifest.guard_id,
         before,
         after,
         changes,
@@ -142,6 +277,63 @@ pub(crate) fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn public_guard_respects_repo_lock() {
+        let t = crate::race::common::TempRepo::new();
+        let repo = Repo::open(t.path()).unwrap();
+        let _lock = crate::lock::Lock::acquire(repo.saw_dir()).unwrap();
+        assert!(matches!(
+            run(&repo, t.path(), &["unused-command".into()]),
+            Err(Error::LockHeld(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signal_still_records_changed_file() {
+        let t = crate::race::common::TempRepo::new();
+        t.write("a", "before");
+        t.commit_all("base");
+        let repo = Repo::open(t.path()).unwrap();
+        let command = ["sh", "-c", "echo after > a; kill -TERM $$"].map(String::from);
+        let report = run(&repo, t.path(), &command).unwrap();
+        assert_eq!(report.exit_code, 128 + libc::SIGTERM);
+        assert!(report.changes.iter().any(|change| change.path == "a"));
+        assert_eq!(
+            linked_before(&report.after),
+            Some(report.before.id.as_str())
+        );
+    }
+
+    #[test]
+    fn live_ids_are_scoped_and_expire_even_without_after() {
+        let t = crate::race::common::TempRepo::new();
+        t.write("a", "1");
+        t.commit_all("base");
+        let repo = Repo::open(t.path()).unwrap();
+        let nested = t.path().join("nested");
+        fs::create_dir(&nested).unwrap();
+        let child = Repo::open(&nested).unwrap();
+        let other = crate::race::common::TempRepo::new();
+        let before = snapshot::create(&repo, Some("guard before"))
+            .unwrap()
+            .snapshot;
+        let (a, lease) = Manifest::start(&repo, &before).unwrap();
+        let (b, _lease) = Manifest::start(&repo, &before).unwrap();
+        assert_ne!(a.guard_id, b.guard_id);
+        assert_eq!(active_guard(&child, &a.guard_id), Some(a.guard_id.clone()));
+        assert_eq!(
+            active_guard(&Repo::open(other.path()).unwrap(), &a.guard_id),
+            None
+        );
+        for bad in ["g", "g01", "g../lock", "g1/../../x", "g1\\x", "g1:stream"] {
+            assert!(guard_dir(&repo, bad).is_err());
+        }
+        drop(lease);
+        assert_eq!(active_guard(&repo, &a.guard_id), None);
+        assert_eq!(active_guard(&repo, &b.guard_id), Some(b.guard_id.clone()));
+    }
 
     #[test]
     fn last_session_pairs_before_and_after() {
@@ -159,6 +351,17 @@ mod tests {
 
         let cmd = ["git".to_string(), "--version".to_string()];
         let r = run(&repo, t.path(), &cmd).unwrap();
+        let dir = fs::read_dir(repo.saw_dir().join("guards"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let manifest: Manifest =
+            serde_json::from_reader(File::open(dir.join("guard.json")).unwrap()).unwrap();
+        assert_eq!(manifest.before, r.before.id);
+        assert_eq!(manifest.after.as_ref(), Some(&r.after.id));
+        assert_eq!(active_guard(&repo, &manifest.guard_id), None);
         let s = last_session(&repo).unwrap().unwrap();
         assert_eq!(s.before.id, r.before.id);
         assert_eq!(s.after.unwrap().id, r.after.id);

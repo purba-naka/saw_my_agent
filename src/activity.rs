@@ -23,9 +23,19 @@ const PREVIEW_BYTES: usize = 2 * 1024;
 /// Stop writing to a single activity file after this many bytes.
 pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_PENDING: usize = 10_000;
+const MARKER_RESERVE: u64 = 64 * 1024;
+const READ_LIMIT: u64 = MAX_FILE_BYTES + MARKER_RESERVE;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Entry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_id: Option<String>,
     pub v: u32,
     pub ts_ms: u64,
     pub tool: String,
@@ -67,8 +77,12 @@ fn truncate_utf8(s: &str, max: usize) -> &str {
 /// Keeps small inputs as they are; replaces huge ones with a marker and a
 /// preview so one giant `Write` cannot fill the disk.
 pub fn cap_input(input: Value) -> Value {
+    bounded_input(input, MAX_INPUT_BYTES)
+}
+
+fn bounded_input(input: Value, limit: usize) -> Value {
     let text = input.to_string();
-    if text.len() <= MAX_INPUT_BYTES {
+    if text.len() <= limit {
         return input;
     }
     json!({
@@ -76,6 +90,61 @@ pub fn cap_input(input: Value) -> Value {
         "_bytes": text.len(),
         "preview": truncate_utf8(&text, PREVIEW_BYTES),
     })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RecordingMode {
+    Off,
+    Metadata,
+    Preview,
+    Full,
+}
+
+impl RecordingMode {
+    fn parse(value: &str) -> Self {
+        match value.trim() {
+            "full" => Self::Full,
+            "preview" => Self::Preview,
+            "metadata" => Self::Metadata,
+            _ => Self::Off,
+        }
+    }
+
+    pub fn for_repo(repo: &Repo) -> Self {
+        use std::io::Read;
+        let dir = repo.saw_dir();
+        let path = dir.join("recording-mode");
+        if check_path(dir, true)
+            .and_then(|_| check_path(&path, false))
+            .is_err()
+        {
+            return Self::Off;
+        }
+        let mode = match fs::File::open(path) {
+            Ok(file) => {
+                let mut text = String::new();
+                match file.take(65).read_to_string(&mut text) {
+                    Ok(n) if n <= 64 => Self::parse(&text),
+                    _ => Self::Off,
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::Full,
+            Err(_) => Self::Off,
+        };
+        match std::env::var("SAW_RECORDING_MODE") {
+            Ok(value) => mode.min(Self::parse(&value)),
+            Err(std::env::VarError::NotPresent) => mode,
+            Err(_) => Self::Off,
+        }
+    }
+
+    fn input(self, value: &Value) -> Value {
+        match self {
+            Self::Off | Self::Metadata => Value::Null,
+            Self::Preview => bounded_input(value.clone(), PREVIEW_BYTES),
+            Self::Full => cap_input(value.clone()),
+        }
+    }
 }
 
 pub fn is_mcp(tool: &str) -> bool {
@@ -115,13 +184,23 @@ impl Writer {
         })
     }
 
-    pub fn write(&mut self, entry: &Entry) {
+    pub fn write(&mut self, entry: &impl Serialize) {
+        self.write_within(entry, MAX_FILE_BYTES);
+    }
+
+    /// Lifecycle markers may use a small reserve so a full log still records
+    /// how the session ended.
+    pub fn write_marker(&mut self, entry: &impl Serialize) {
+        self.write_within(entry, MAX_FILE_BYTES + MARKER_RESERVE);
+    }
+
+    fn write_within(&mut self, entry: &impl Serialize, cap: u64) {
         let Ok(mut line) = serde_json::to_vec(entry) else {
             self.dropped += 1;
             return;
         };
         line.push(b'\n');
-        if self.bytes + line.len() as u64 > MAX_FILE_BYTES {
+        if self.bytes + line.len() as u64 > cap {
             self.dropped += 1;
             return;
         }
@@ -152,6 +231,7 @@ fn open_options(create_new: bool) -> fs::OpenOptions {
 /// Turns a stream-json conversation into entries: a `tool_use` is held until
 /// its `tool_result` reports success or error.
 pub struct Recorder {
+    mode: RecordingMode,
     writer: Writer,
     pending: HashMap<String, (Entry, Instant)>,
 }
@@ -159,9 +239,19 @@ pub struct Recorder {
 impl Recorder {
     pub fn new(writer: Writer) -> Recorder {
         Recorder {
+            mode: RecordingMode::Full,
             writer,
             pending: HashMap::new(),
         }
+    }
+
+    pub fn create(path: &Path, mode: RecordingMode) -> Option<Self> {
+        if mode == RecordingMode::Off {
+            return None;
+        }
+        let mut recorder = Self::new(Writer::create_new(path).ok()?);
+        recorder.mode = mode;
+        Some(recorder)
     }
 
     pub fn tool_use(&mut self, id: &str, name: &str, input: &Value, subagent: bool) {
@@ -170,21 +260,32 @@ impl Recorder {
             return;
         }
         let entry = Entry {
+            state: Some("running".into()),
+            call_id: identifier(id),
+            agent_id: None,
+            guard_id: None,
             v: 1,
             ts_ms: now_ms(),
             tool: clean_tool(name),
-            input: cap_input(input.clone()),
+            input: self.mode.input(input),
             ok: None,
             duration_ms: None,
             error: None,
             subagent,
         };
+        if self.pending.contains_key(id) {
+            return;
+        }
+        if entry.call_id.is_some() {
+            self.writer.write(&entry);
+        }
         self.pending.insert(id.to_string(), (entry, Instant::now()));
     }
 
     pub fn tool_result(&mut self, id: &str, is_error: bool) {
         if let Some((mut entry, started)) = self.pending.remove(id) {
             entry.ok = Some(!is_error);
+            entry.state = Some(if is_error { "failed" } else { "success" }.into());
             entry.duration_ms = Some(started.elapsed().as_millis() as u64);
             self.writer.write(&entry);
         }
@@ -194,7 +295,8 @@ impl Recorder {
     pub fn finish(&mut self) {
         let mut rest: Vec<_> = self.pending.drain().map(|(_, (e, _))| e).collect();
         rest.sort_by_key(|e| e.ts_ms);
-        for e in rest {
+        for mut e in rest {
+            e.state = Some("unknown".into());
             self.writer.write(&e);
         }
     }
@@ -208,47 +310,168 @@ pub fn activity_dir(repo: &Repo) -> PathBuf {
     repo.saw_dir().join("activity")
 }
 
-/// Handles one Claude Code `PostToolUse` / `PostToolUseFailure` hook payload.
-/// Other events are ignored. Only the fields below are read; the tool's
-/// response is never stored.
+const EVENTS: [&str; 7] = [
+    "SessionStart",
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "SubagentStart",
+    "SubagentStop",
+    "SessionEnd",
+];
+
+fn identifier(id: &str) -> Option<String> {
+    (!id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+    .then(|| id.to_owned())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Lifecycle {
+    v: u32,
+    event: String,
+    session_id: String,
+    ts_ms: u64,
+    agent_id: Option<String>,
+    agent_type: Option<String>,
+    guard_id: Option<String>,
+}
+
 pub fn record_hook(payload: &[u8], start: &Path) -> Result<()> {
+    record_scoped_hook(payload, start, false)
+}
+
+pub fn record_scoped_hook(payload: &[u8], start: &Path, global: bool) -> Result<()> {
+    if std::env::var_os("SAW_RACE_CHILD").is_some() {
+        return Ok(());
+    }
     let v: Value = serde_json::from_slice(payload)?;
-    let failed = match v["hook_event_name"].as_str() {
-        Some("PostToolUse") => false,
-        Some("PostToolUseFailure") => true,
-        _ => return Ok(()),
+    let Some(event) = v["hook_event_name"].as_str().filter(|s| EVENTS.contains(s)) else {
+        return Ok(());
     };
-    let session = v["session_id"].as_str().filter(|s| valid_session(s));
-    let tool = v["tool_name"].as_str().filter(|t| !t.is_empty());
-    let (Some(session), Some(tool)) = (session, tool) else {
-        return Err(Error::Operational(
-            "hook payload lacks session or tool".into(),
-        ));
+    let session = v["session_id"]
+        .as_str()
+        .filter(|s| valid_session(s))
+        .ok_or_else(|| Error::Operational("invalid session".into()))?;
+    let is_tool = matches!(event, "PreToolUse" | "PostToolUse" | "PostToolUseFailure");
+    let tool = v["tool_name"].as_str().unwrap_or_default();
+    if is_tool && tool.is_empty() {
+        return Err(Error::Operational("missing tool".into()));
+    }
+    let cwd = v["cwd"].as_str();
+    let repo = match Repo::open(start) {
+        Ok(repo) => {
+            if let Some(cwd) = cwd {
+                let cwd = Path::new(cwd);
+                let same = if cwd.is_absolute() {
+                    cwd == repo.root() || Repo::open(cwd).is_ok_and(|r| r.root() == repo.root())
+                } else {
+                    !global
+                };
+                if !same {
+                    return Ok(());
+                }
+            }
+            repo
+        }
+        Err(e) if !global => match cwd {
+            Some(cwd) => Repo::open(Path::new(cwd))?,
+            None => return Err(e),
+        },
+        Err(e) => return Err(e),
     };
-    let repo = Repo::open(start).or_else(|e| match v["cwd"].as_str() {
-        Some(cwd) => Repo::open(Path::new(cwd)),
-        None => Err(e),
-    })?;
+    if global {
+        let local = repo.root().join(".claude").join("settings.local.json");
+        match settings_bytes(&local) {
+            Ok(None) => {}
+            Ok(Some(bytes)) => {
+                let covered = serde_json::from_slice::<Value>(&bytes)
+                    .ok()
+                    .and_then(|root| scan(&root, HOOK_COMMAND))
+                    .map(|(_, _, events)| events);
+                if covered.is_none_or(|events| events.contains(&event)) {
+                    return Ok(());
+                }
+            }
+            Err(_) => return Ok(()),
+        }
+    }
+    let mut mode = RecordingMode::for_repo(&repo);
+    if global {
+        mode = mode.min(RecordingMode::Metadata);
+    }
+    if mode == RecordingMode::Off {
+        return Ok(());
+    }
     let dir = activity_dir(&repo);
     for path in [repo.saw_dir(), &dir] {
         check_path(path, true).map_err(|e| Error::io("checking activity directory", e))?;
     }
     fs::create_dir_all(&dir).map_err(|e| Error::io("creating activity directory", e))?;
-    let entry = Entry {
-        v: 1,
+    check_path(&dir.join("lock"), false).map_err(|e| Error::io("checking activity lock", e))?;
+    let _lock = crate::lock::Lock::acquire(&dir)?;
+    crate::retention::ensure_no_pending(&dir)
+        .map_err(|e| Error::io("pending activity recovery", e))?;
+    let path = dir.join(format!("{session}.jsonl"));
+    let fresh = event == "SessionStart" && !path.try_exists().unwrap_or(true);
+    let mut w = if fresh {
+        Writer::create_new(&path)
+    } else {
+        Writer::append_to(&path)
+    }
+    .map_err(|e| Error::io("opening activity file", e))?;
+    let lifecycle = Lifecycle {
+        v: 2,
+        event: event.into(),
+        session_id: session.into(),
         ts_ms: now_ms(),
-        tool: clean_tool(tool),
-        input: cap_input(v["tool_input"].clone()),
-        ok: Some(!failed),
-        duration_ms: v["duration_ms"].as_u64(),
-        error: v["error"]
-            .as_str()
-            .map(|e| truncate_utf8(e, 2000).to_string()),
-        subagent: v["agent_id"].is_string(),
+        agent_id: v["agent_id"].as_str().and_then(identifier),
+        agent_type: v["agent_type"].as_str().and_then(identifier),
+        guard_id: crate::guard::current_guard_id(&repo),
     };
-    let mut w = Writer::append_to(&dir.join(format!("{session}.jsonl")))
-        .map_err(|e| Error::io("opening activity file", e))?;
-    w.write(&entry);
+    if is_tool {
+        let failed = event == "PostToolUseFailure";
+        let state = match event {
+            "PreToolUse" => "running",
+            "PostToolUse" => "success",
+            _ if v["is_interrupt"] == true => "interrupted",
+            _ => "failed",
+        };
+        let entry = Entry {
+            v: 2,
+            ts_ms: lifecycle.ts_ms,
+            tool: clean_tool(tool),
+            input: mode.input(&v["tool_input"]),
+            ok: (event != "PreToolUse").then_some(!failed),
+            duration_ms: v["duration_ms"].as_u64(),
+            error: v["error"]
+                .as_str()
+                .filter(|_| failed && mode == RecordingMode::Full)
+                .map(|e| truncate_utf8(e, 2000).to_owned()),
+            subagent: lifecycle.agent_id.is_some(),
+            state: Some(state.into()),
+            call_id: v["tool_use_id"].as_str().and_then(identifier),
+            agent_id: lifecycle.agent_id.clone(),
+            guard_id: lifecycle.guard_id.clone(),
+        };
+        let mut record = serde_json::to_value(entry)?;
+        record["event"] = json!(event);
+        record["session_id"] = json!(session);
+        w.write(&record);
+    } else {
+        w.write_marker(&lifecycle);
+        if fresh && w.dropped == 0 {
+            let mut marker = open_options(true)
+                .open(dir.join(format!("{session}.owner")))
+                .map_err(|e| Error::io("creating owner marker", e))?;
+            marker
+                .write_all(session.as_bytes())
+                .map_err(|e| Error::io("writing owner marker", e))?;
+        }
+    }
     Ok(())
 }
 
@@ -267,6 +490,8 @@ pub struct Session {
     /// `hook <session-id>` or `race <run-id>/<n>`.
     pub label: String,
     pub started_ms: u64,
+    pub ended_ms: Option<u64>,
+    pub lifecycle: Vec<Lifecycle>,
     pub entries: Vec<Entry>,
     /// Lines that could not be read (corrupt or from a newer version).
     pub unreadable_lines: usize,
@@ -274,27 +499,132 @@ pub struct Session {
 
 /// Tolerant: bad lines are counted, not fatal.
 pub fn load(path: &Path) -> Result<(Vec<Entry>, usize)> {
+    let log = read_log(path, None, READ_LIMIT)?;
+    Ok((log.entries, log.bad))
+}
+
+#[derive(Default)]
+struct Log {
+    entries: Vec<Entry>,
+    lifecycle: Vec<Lifecycle>,
+    bad: usize,
+    ended: Option<u64>,
+}
+
+fn read_log(path: &Path, session: Option<&str>, limit: u64) -> Result<Log> {
     use std::io::Read;
     let file = fs::File::open(path).map_err(|e| Error::io("opening activity file", e))?;
     let mut data = Vec::new();
-    file.take(MAX_FILE_BYTES + 1)
+    file.take(limit + 1)
         .read_to_end(&mut data)
         .map_err(|e| Error::io("reading activity file", e))?;
-    if data.len() as u64 > MAX_FILE_BYTES {
-        return Ok((Vec::new(), 1));
+    if data.len() as u64 > limit {
+        return Ok(Log {
+            bad: 1,
+            ..Log::default()
+        });
     }
-    let mut entries = Vec::new();
-    let mut bad = 0;
+    let mut log = Log::default();
+    let mut calls = HashMap::new();
+    let mut open = 0usize;
     for line in data
         .split(|b| *b == b'\n')
         .filter(|l| !l.iter().all(u8::is_ascii_whitespace))
     {
-        match serde_json::from_slice::<Entry>(line) {
-            Ok(e) => entries.push(e),
-            Err(_) => bad += 1,
+        let Ok(value) = serde_json::from_slice::<Value>(line) else {
+            log.bad += 1;
+            continue;
+        };
+        match value["v"].as_u64() {
+            Some(1) => {}
+            Some(2) => {
+                let Some(event) = value["event"].as_str() else {
+                    log.bad += 1;
+                    continue;
+                };
+                if !EVENTS.contains(&event) {
+                    continue;
+                }
+                if !value["session_id"]
+                    .as_str()
+                    .is_some_and(|id| valid_session(id) && session.is_none_or(|s| s == id))
+                {
+                    log.bad += 1;
+                    continue;
+                }
+                if !matches!(event, "PreToolUse" | "PostToolUse" | "PostToolUseFailure") {
+                    let Ok(mark) = serde_json::from_value::<Lifecycle>(value) else {
+                        log.bad += 1;
+                        continue;
+                    };
+                    if mark.event == "SessionEnd" {
+                        log.ended = Some(mark.ts_ms);
+                        for item in &mut log.entries {
+                            if item.state.as_deref() == Some("running") {
+                                item.state = Some("unknown".into());
+                            }
+                        }
+                    }
+                    if mark.event == "SessionStart" {
+                        log.ended = None;
+                    }
+                    log.lifecycle.push(mark);
+                    continue;
+                }
+            }
+            Some(_) => continue,
+            None => {
+                log.bad += 1;
+                continue;
+            }
+        }
+        let Ok(mut e) = serde_json::from_value::<Entry>(value) else {
+            log.bad += 1;
+            continue;
+        };
+        if let Some(id) = &e.call_id {
+            let key = (e.guard_id.clone(), e.agent_id.clone(), id.clone());
+            if let Some(index) = calls.get(&key).copied() {
+                let old: &mut Entry = &mut log.entries[index];
+                if old.tool != e.tool
+                    || old.state.as_deref() == Some("conflict")
+                    || (old.ok.is_some() && e.ok.is_some() && old.state != e.state)
+                {
+                    old.ok = None;
+                    old.state = Some("conflict".into());
+                    continue;
+                }
+                if (old.state.as_deref() == Some("running") && e.state != old.state)
+                    || (old.ok.is_none() && e.ok.is_some())
+                {
+                    if old.state.as_deref() == Some("running") {
+                        open = open.saturating_sub(1);
+                    }
+                    if e.duration_ms.is_none() && e.ok.is_some() {
+                        e.duration_ms = e.ts_ms.checked_sub(old.ts_ms);
+                    }
+                    e.ts_ms = old.ts_ms.min(e.ts_ms);
+                    *old = e;
+                }
+                continue;
+            }
+            if e.state.as_deref() == Some("running") {
+                if open >= MAX_PENDING {
+                    log.bad += 1;
+                    continue;
+                }
+                open += 1;
+            }
+            calls.insert(key, log.entries.len());
+        }
+        log.entries.push(e);
+    }
+    for e in &mut log.entries {
+        if e.state.as_deref() == Some("running") && (log.ended.is_some() || e.call_id.is_none()) {
+            e.state = Some("unknown".into());
         }
     }
-    Ok((entries, bad))
+    Ok(log)
 }
 
 fn check_path(path: &Path, directory: bool) -> std::io::Result<()> {
@@ -329,23 +659,26 @@ fn read_dir_sorted(dir: &Path) -> Result<Vec<fs::DirEntry>> {
 
 /// All recorded sessions, newest first. Symlinked files are skipped.
 pub fn discover(repo: &Repo) -> Result<Vec<Session>> {
+    discover_matching(repo, None)
+}
+
+pub fn discover_matching(repo: &Repo, filter: Option<&str>) -> Result<Vec<Session>> {
+    let filter = filter.map(str::to_lowercase);
     check_path(repo.saw_dir(), true).map_err(|e| Error::io("checking storage", e))?;
     let mut out = Vec::new();
+    let mut candidates = Vec::new();
     let mut push = |source, label: String, path: PathBuf| -> Result<()> {
         let meta =
             fs::symlink_metadata(&path).map_err(|e| Error::io("reading activity file", e))?;
         if !meta.is_file() || crate::doctor::is_link(&meta) {
             return Ok(());
         }
-        let (entries, unreadable_lines) = load(&path)?;
-        let started_ms = entries.iter().map(|e| e.ts_ms).min().unwrap_or(0);
-        out.push(Session {
-            source,
-            label,
-            started_ms,
-            entries,
-            unreadable_lines,
-        });
+        if filter
+            .as_ref()
+            .is_none_or(|q| label.to_lowercase().contains(q))
+        {
+            candidates.push((meta.modified().ok(), source, label, path, meta.len()));
+        }
         Ok(())
     };
     for e in read_dir_sorted(&activity_dir(repo))? {
@@ -370,6 +703,35 @@ pub fn discover(repo: &Repo) -> Result<Vec<Session>> {
             }
         }
     }
+    candidates.sort_by_key(|c| std::cmp::Reverse(c.0));
+    let mut remaining = 64 * 1024 * 1024u64;
+    for (_, source, label, path, size) in candidates {
+        let log = if size > remaining || size > READ_LIMIT {
+            Log {
+                bad: 1,
+                ..Log::default()
+            }
+        } else {
+            remaining -= size;
+            read_log(&path, label.strip_prefix("hook "), size)?
+        };
+        let started_ms = log
+            .entries
+            .iter()
+            .map(|e| e.ts_ms)
+            .chain(log.lifecycle.iter().map(|m| m.ts_ms))
+            .min()
+            .unwrap_or(0);
+        out.push(Session {
+            source,
+            label,
+            started_ms,
+            ended_ms: log.ended,
+            lifecycle: log.lifecycle,
+            entries: log.entries,
+            unreadable_lines: log.bad,
+        });
+    }
     out.sort_by(|a, b| b.started_ms.cmp(&a.started_ms).then(a.label.cmp(&b.label)));
     Ok(out)
 }
@@ -392,6 +754,9 @@ pub fn summary(entries: &[Entry]) -> Vec<(String, usize)> {
 /// targeted. Control characters are escaped; the result is one line.
 pub fn describe(e: &Entry) -> String {
     let i = &e.input;
+    if i.is_null() {
+        return "—".into();
+    }
     let pick = |keys: &[&str]| keys.iter().find_map(|k| i[*k].as_str()).map(str::to_owned);
     let text = match e.tool.as_str() {
         "Bash" | "PowerShell" => pick(&["command"]),
@@ -410,93 +775,321 @@ pub fn describe(e: &Entry) -> String {
 }
 
 pub const HOOK_COMMAND: &str = "saw-my-agent hook";
+const GLOBAL_COMMAND: &str = "saw-my-agent hook --global";
 
-/// The Claude Code settings that make every tool call reach `saw-my-agent hook`.
-pub fn hook_config() -> Value {
-    let entry = json!([{ "hooks": [{ "type": "command", "command": HOOK_COMMAND }] }]);
-    json!({ "hooks": { "PostToolUse": entry, "PostToolUseFailure": entry } })
+#[derive(Serialize)]
+pub struct HookStatus {
+    pub local: &'static str,
+    pub global: &'static str,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum Install {
-    Created,
-    Updated,
-    AlreadyInstalled,
+pub fn hook_status(start: &Path) -> HookStatus {
+    let local = Repo::open(start)
+        .ok()
+        .map(|repo| repo.root().join(".claude"));
+    let global = global_dir();
+    HookStatus {
+        local: local.map_or("unavailable", |dir| {
+            inspect_settings(&dir, "settings.local.json", HOOK_COMMAND)
+        }),
+        global: global.map_or("unavailable", |dir| {
+            inspect_settings(&dir, "settings.json", GLOBAL_COMMAND)
+        }),
+    }
+}
+
+fn global_dir() -> Option<PathBuf> {
+    match std::env::var_os("CLAUDE_CONFIG_DIR") {
+        Some(dir) => Some(PathBuf::from(dir)).filter(|p| p.is_absolute()),
+        None => std::env::home_dir().map(|home| home.join(".claude")),
+    }
+}
+
+fn inspect_settings(dir: &Path, name: &str, command: &str) -> &'static str {
+    let bytes = match settings_bytes(&dir.join(name)) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return "absent",
+        Err(_) => return "invalid",
+    };
+    serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|root| hook_coverage(&root, command))
+        .unwrap_or("invalid")
+}
+
+type Scan = (bool, bool, Vec<&'static str>);
+
+/// Own-command found, other-scope command found, events fully covered.
+fn scan(root: &Value, command: &str) -> Option<Scan> {
+    let Some(hooks) = root.as_object()?.get("hooks") else {
+        return Some((false, false, Vec::new()));
+    };
+    let hooks = hooks.as_object()?;
+    let (mut found, mut other, mut covered) = (false, false, Vec::new());
+    for event in EVENTS {
+        let Some(groups) = hooks.get(event) else {
+            continue;
+        };
+        let mut complete = false;
+        for group in groups.as_array()? {
+            let unrestricted = match group.get("matcher") {
+                None => true,
+                Some(m) => matches!(m.as_str()?, "" | "*"),
+            };
+            for handler in group.get("hooks")?.as_array()? {
+                if handler.get("type")?.as_str()? != "command" {
+                    continue;
+                }
+                let cmd = handler.get("command")?.as_str()?;
+                if cmd == command {
+                    found = true;
+                    complete |= unrestricted && handler.get("if").is_none();
+                } else if matches!(cmd, HOOK_COMMAND | GLOBAL_COMMAND) {
+                    other = true;
+                }
+            }
+        }
+        if complete {
+            covered.push(event);
+        }
+    }
+    Some((found, other, covered))
+}
+
+fn hook_coverage(root: &Value, command: &str) -> Option<&'static str> {
+    let (found, other, covered) = scan(root, command)?;
+    Some(if !found {
+        if other { "wrong_scope" } else { "absent" }
+    } else if covered.len() == EVENTS.len()
+        && root.get("disableAllHooks") != Some(&Value::Bool(true))
+    {
+        "installed"
+    } else {
+        "partial"
+    })
+}
+
+/// The Claude Code settings that make every tool call reach `saw-my-agent hook`.
+pub fn hook_config(global: bool) -> Value {
+    scoped_config(if global { GLOBAL_COMMAND } else { HOOK_COMMAND })
+}
+
+fn scoped_config(command: &str) -> Value {
+    let entry = json!([{ "hooks": [{ "type": "command", "command": command }] }]);
+    let mut config = json!({"hooks":{}});
+    for event in EVENTS {
+        config["hooks"][event] = entry.clone();
+    }
+    config
+}
+
+#[derive(Debug, Serialize)]
+pub struct HookChange {
+    pub changed: usize,
+    pub applied: bool,
+    pub backup: Option<PathBuf>,
 }
 
 fn settings_error(what: &str) -> Error {
-    Error::Operational(format!(
-        "Claude settings: {what}; add the hook by hand (saw-my-agent hook --print-config)"
-    ))
+    Error::Operational(format!("Claude settings: {what}"))
 }
 
-/// Adds the hook to `<repo>/.claude/settings.local.json` (Claude Code's
-/// per-user, not-shared project settings), keeping everything else in the
-/// file. Refuses to touch a file it cannot parse. Writes atomically.
-pub fn install_hook(repo_root: &Path) -> Result<Install> {
-    let dir = repo_root.join(".claude");
-    let path = dir.join("settings.local.json");
-    check_path(&dir, true)
-        .and_then(|_| check_path(&path, false))
-        .map_err(|e| settings_error(&e.to_string()))?;
-    let existed = path
-        .try_exists()
-        .map_err(|e| Error::io("checking Claude settings", e))?;
-    let mut root: Value = if existed {
-        let text =
-            fs::read_to_string(&path).map_err(|e| Error::io("reading Claude settings", e))?;
-        serde_json::from_str(&text)
-            .map_err(|e| settings_error(&format!("{} is not valid JSON ({e})", path.display())))?
-    } else {
-        json!({})
-    };
-    let obj = root
-        .as_object_mut()
-        .ok_or_else(|| settings_error("the file is not a JSON object"))?;
-    let hooks = obj
-        .entry("hooks")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .ok_or_else(|| settings_error("\"hooks\" is not an object"))?;
-    let mut changed = false;
-    for event in ["PostToolUse", "PostToolUseFailure"] {
-        let list = hooks
-            .entry(event)
-            .or_insert_with(|| json!([]))
+fn edit_hooks(root: &mut Value, uninstall: bool, command: &str) -> Result<usize> {
+    hook_coverage(root, command).ok_or_else(|| settings_error("invalid hook structure"))?;
+    let config = scoped_config(command);
+    let mut changed = 0;
+    for event in EVENTS {
+        let canonical = &config["hooks"][event][0];
+        if uninstall && root["hooks"].get(event).is_none() {
+            continue;
+        }
+        if root.get("hooks").is_none() {
+            root["hooks"] = json!({});
+        }
+        if root["hooks"].get(event).is_none() {
+            root["hooks"][event] = json!([]);
+        }
+        let list = root["hooks"][event]
             .as_array_mut()
-            .ok_or_else(|| settings_error(&format!("\"{event}\" is not a list")))?;
-        let present = list.iter().any(|m| {
-            m["hooks"]
+            .ok_or_else(|| settings_error("invalid event list"))?;
+        let mut present = false;
+        for group in list.iter() {
+            for handler in group["hooks"]
                 .as_array()
-                .is_some_and(|hs| hs.iter().any(|h| h["command"] == HOOK_COMMAND))
-        });
-        if !present {
-            list.extend(
-                hook_config()["hooks"][event]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default(),
-            );
-            changed = true;
+                .ok_or_else(|| settings_error("invalid group"))?
+            {
+                if handler["command"] != command {
+                    if matches!(
+                        handler["command"].as_str(),
+                        Some(HOOK_COMMAND | GLOBAL_COMMAND)
+                    ) {
+                        return Err(settings_error(
+                            "hook belongs to another scope; review manually",
+                        ));
+                    }
+                    continue;
+                }
+                if handler != &canonical["hooks"][0]
+                    || group.as_object().is_none_or(|obj| obj.len() != 1)
+                    || present
+                {
+                    return Err(settings_error(
+                        "customized or duplicate saw-my-agent hook; review manually",
+                    ));
+                }
+                present = true;
+            }
+        }
+        if uninstall && present {
+            list.retain_mut(|group| {
+                if group == canonical {
+                    return false;
+                }
+                if let Some(handlers) = group["hooks"].as_array_mut() {
+                    handlers.retain(|h| h != &canonical["hooks"][0]);
+                }
+                true
+            });
+            if list.is_empty() {
+                root["hooks"].as_object_mut().unwrap().remove(event);
+            }
+            changed += 1;
+        } else if !uninstall && !present {
+            list.push(canonical.clone());
+            changed += 1;
         }
     }
-    if !changed {
-        return Ok(Install::AlreadyInstalled);
+    if uninstall && changed > 0 && root["hooks"].as_object().is_some_and(|map| map.is_empty()) {
+        root.as_object_mut().unwrap().remove("hooks");
     }
-    fs::create_dir_all(&dir).map_err(|e| Error::io("creating .claude", e))?;
-    let mut tmp = tempfile::NamedTempFile::new_in(&dir)
+    Ok(changed)
+}
+
+fn settings_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let dir = path
+        .parent()
+        .ok_or_else(|| settings_error("missing parent"))?;
+    check_path(dir, true)
+        .and_then(|_| check_path(path, false))
+        .map_err(|e| settings_error(&e.to_string()))?;
+    let file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::io("opening Claude settings", e)),
+    };
+    let mut data = Vec::new();
+    file.take(1024 * 1024 + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| Error::io("reading Claude settings", e))?;
+    if data.len() > 1024 * 1024 {
+        return Err(settings_error("file exceeds 1 MiB"));
+    }
+    Ok(Some(data))
+}
+
+fn replace_settings(path: &Path, original: Option<&[u8]>, data: &[u8]) -> Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| settings_error("missing parent"))?;
+    if data.len() > 1024 * 1024 {
+        return Err(settings_error("updated file exceeds 1 MiB"));
+    }
+    fs::create_dir_all(dir).map_err(|e| Error::io("creating Claude directory", e))?;
+    check_path(dir, true).map_err(|e| settings_error(&e.to_string()))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)
+        .map_err(|e| Error::io("staging Claude settings", e))?;
+    tmp.write_all(data)
+        .and_then(|_| tmp.as_file().sync_all())
         .map_err(|e| Error::io("writing Claude settings", e))?;
-    let mut text = serde_json::to_string_pretty(&root)?;
-    text.push('\n');
-    tmp.write_all(text.as_bytes())
-        .map_err(|e| Error::io("writing Claude settings", e))?;
-    tmp.persist(&path)
-        .map_err(|e| Error::io("writing Claude settings", e.error))?;
-    Ok(if existed {
-        Install::Updated
+    if settings_bytes(path)?.as_deref() != original {
+        return Err(settings_error("file changed during update; retry"));
+    }
+    if original.is_some() {
+        let permissions = fs::symlink_metadata(path)
+            .map_err(|e| Error::io("checking settings permissions", e))?
+            .permissions();
+        if permissions.readonly() {
+            return Err(settings_error("file is read-only"));
+        }
+        tmp.as_file()
+            .set_permissions(permissions)
+            .map_err(|e| Error::io("preserving settings permissions", e))?;
+        tmp.persist(path)
     } else {
-        Install::Created
-    })
+        tmp.persist_noclobber(path)
+    }
+    .map_err(|e| Error::io("replacing Claude settings", e.error))?;
+    Ok(())
+}
+
+pub fn change_hook(repo: &Repo, uninstall: bool, apply: bool) -> Result<HookChange> {
+    let path = repo.root().join(".claude/settings.local.json");
+    change_settings(&path, repo.saw_dir(), HOOK_COMMAND, uninstall, apply)
+}
+
+pub fn change_global_hook(uninstall: bool, apply: bool) -> Result<HookChange> {
+    let dir = global_dir()
+        .ok_or_else(|| settings_error("missing absolute Claude configuration directory"))?;
+    for parent in dir.ancestors() {
+        check_path(parent, true).map_err(|e| settings_error(&e.to_string()))?;
+    }
+    change_settings(
+        &dir.join("settings.json"),
+        &dir.join("saw-my-agent"),
+        GLOBAL_COMMAND,
+        uninstall,
+        apply,
+    )
+}
+
+fn change_settings(
+    path: &Path,
+    saw: &Path,
+    command: &str,
+    uninstall: bool,
+    apply: bool,
+) -> Result<HookChange> {
+    let original = settings_bytes(path)?;
+    let mut root = match &original {
+        Some(bytes) => serde_json::from_slice(bytes).map_err(|_| settings_error("invalid JSON"))?,
+        None => json!({}),
+    };
+    let changed = edit_hooks(&mut root, uninstall, command)?;
+    let mut report = HookChange {
+        changed,
+        applied: false,
+        backup: None,
+    };
+    if !apply || changed == 0 {
+        return Ok(report);
+    }
+    check_path(saw, true)
+        .and_then(|_| check_path(&saw.join("lock"), false))
+        .map_err(|e| settings_error(&e.to_string()))?;
+    let _lock = crate::lock::Lock::acquire(saw)?;
+    if let Some(bytes) = &original {
+        let mut backup = tempfile::Builder::new()
+            .prefix("claude-settings-")
+            .suffix(".bak")
+            .tempfile_in(saw)
+            .map_err(|e| Error::io("creating settings backup", e))?;
+        backup
+            .write_all(bytes)
+            .and_then(|_| backup.as_file().sync_all())
+            .map_err(|e| Error::io("writing settings backup", e))?;
+        report.backup = Some(
+            backup
+                .keep()
+                .map_err(|e| Error::io("saving settings backup", e.error))?
+                .1,
+        );
+    }
+    let mut data = serde_json::to_vec_pretty(&root)?;
+    data.push(b'\n');
+    replace_settings(path, original.as_deref(), &data)?;
+    report.applied = true;
+    Ok(report)
 }
 
 /// Plain or coloured outline of the sessions for non-interactive use.
@@ -536,10 +1129,15 @@ pub fn render_text(sessions: &[Session], expand: bool, colour: bool) -> String {
             unreadable,
         ));
         for e in &s.entries {
-            let (mark, color) = match e.ok {
-                Some(true) => ("\u{2713}", style::GREEN),
-                Some(false) => ("\u{2717}", style::RED),
-                None => ("?", style::YELLOW),
+            let (mark, color) = match e.state.as_deref() {
+                Some("running") => ("RUNNING", style::YELLOW),
+                Some("interrupted") => ("INTERRUPTED", style::RED),
+                Some("conflict") => ("CONFLICT", style::YELLOW),
+                _ => match e.ok {
+                    Some(true) => ("\u{2713}", style::GREEN),
+                    Some(false) => ("\u{2717}", style::RED),
+                    None => ("?", style::YELLOW),
+                },
             };
             let time = crate::timefmt::utc(e.ts_ms / 1000);
             let time = time.get(11..19).unwrap_or("--:--:--");
@@ -601,12 +1199,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(other.path(), dir.path().join(".claude")).unwrap();
-        assert!(install_hook(dir.path()).is_err());
+        assert!(settings_bytes(&dir.path().join(".claude/settings.local.json")).is_err());
         assert!(!other.path().join("settings.local.json").exists());
     }
 
     fn entry(tool: &str, input: Value) -> Entry {
         Entry {
+            state: None,
+            call_id: None,
+            agent_id: None,
+            guard_id: None,
             v: 1,
             ts_ms: 1,
             tool: tool.into(),
@@ -656,6 +1258,38 @@ mod tests {
         assert_eq!(entries[2].ok, None, "no result seen: unknown, not success");
         assert_eq!(mcp_server(&entries[2].tool), Some("github"));
         assert!(is_mcp(&entries[2].tool) && !is_mcp("Bash"));
+    }
+
+    #[test]
+    fn markers_use_a_small_reserve_beyond_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.jsonl");
+        let mut w = Writer::create_new(&path).unwrap();
+        w.bytes = MAX_FILE_BYTES;
+        w.write(&json!({"v": 2}));
+        assert_eq!(w.dropped, 1);
+        w.write_marker(&json!({"v": 2, "event": "SessionEnd"}));
+        assert_eq!(w.dropped, 1);
+        w.bytes = READ_LIMIT;
+        w.write_marker(&json!({"v": 2}));
+        assert_eq!(w.dropped, 2);
+    }
+
+    #[test]
+    fn unresolved_limit_does_not_count_finished_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.jsonl");
+        let mut text = String::new();
+        for i in 0..(MAX_PENDING + 5) {
+            for state in ["running", "success"] {
+                text.push_str(&format!(
+                    "{{\"v\":2,\"event\":\"PostToolUse\",\"session_id\":\"s\",\"ts_ms\":1,\"tool\":\"Read\",\"input\":null,\"call_id\":\"c{i}\",\"state\":\"{state}\"}}\n"
+                ));
+            }
+        }
+        fs::write(&path, text).unwrap();
+        let (entries, bad) = load(&path).unwrap();
+        assert_eq!((entries.len(), bad), (MAX_PENDING + 5, 0));
     }
 
     #[test]
@@ -762,10 +1396,11 @@ mod tests {
 
     #[test]
     fn install_creates_merges_and_is_idempotent() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::race::common::TempRepo::new();
+        let repo = Repo::open(dir.path()).unwrap();
         let path = dir.path().join(".claude/settings.local.json");
-        assert_eq!(install_hook(dir.path()).unwrap(), Install::Created);
-        assert_eq!(install_hook(dir.path()).unwrap(), Install::AlreadyInstalled);
+        assert!(change_hook(&repo, false, true).unwrap().applied);
+        assert_eq!(change_hook(&repo, false, true).unwrap().changed, 0);
         let v: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(
             v["hooks"]["PostToolUse"][0]["hooks"][0]["command"],
@@ -781,7 +1416,7 @@ mod tests {
             r#"{"permissions":{"allow":["Bash(ls)"]},"hooks":{"PostToolUse":[{"matcher":"Edit","hooks":[{"type":"command","command":"fmt.sh"}]}],"Stop":[]}}"#,
         )
         .unwrap();
-        assert_eq!(install_hook(dir.path()).unwrap(), Install::Updated);
+        assert!(change_hook(&repo, false, true).unwrap().backup.is_some());
         let v: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(
             v["permissions"]["allow"][0], "Bash(ls)",
@@ -791,12 +1426,55 @@ mod tests {
         let post = v["hooks"]["PostToolUse"].as_array().unwrap();
         assert_eq!(post.len(), 2, "existing hook kept, ours added");
         assert_eq!(post[0]["hooks"][0]["command"], "fmt.sh");
-        assert_eq!(install_hook(dir.path()).unwrap(), Install::AlreadyInstalled);
+        assert_eq!(change_hook(&repo, false, true).unwrap().changed, 0);
+    }
+
+    #[test]
+    fn uninstall_refuses_locked_or_readonly_settings() {
+        let t = crate::race::common::TempRepo::new();
+        let repo = Repo::open(t.path()).unwrap();
+        change_hook(&repo, false, true).unwrap();
+        let file = t.path().join(".claude/settings.local.json");
+        let original = fs::read(&file).unwrap();
+        let lock = crate::lock::Lock::acquire(repo.saw_dir()).unwrap();
+        assert!(change_hook(&repo, true, true).is_err());
+        drop(lock);
+        let permissions = fs::metadata(&file).unwrap().permissions();
+        let mut readonly = permissions.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&file, readonly).unwrap();
+        let result = change_hook(&repo, true, true);
+        fs::set_permissions(&file, permissions).unwrap();
+        assert!(result.is_err());
+        assert_eq!(fs::read(&file).unwrap(), original);
+        let backup = change_hook(&repo, true, true).unwrap().backup.unwrap();
+        let current = fs::read(&file).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&current).unwrap(),
+            json!({})
+        );
+        replace_settings(&file, Some(&current), &fs::read(backup).unwrap()).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), original);
+    }
+
+    #[test]
+    fn settings_replacement_rejects_concurrent_edits_and_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.local.json");
+        fs::write(&path, b"newer").unwrap();
+        assert!(replace_settings(&path, Some(b"old"), b"replacement").is_err());
+        assert!(replace_settings(&path, None, b"replacement").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"newer");
+        let mut config = hook_config(false);
+        let groups = config["hooks"]["PostToolUse"].as_array_mut().unwrap();
+        groups.push(groups[0].clone());
+        assert!(edit_hooks(&mut config, true, HOOK_COMMAND).is_err());
     }
 
     #[test]
     fn install_refuses_unreadable_settings_and_leaves_them_alone() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::race::common::TempRepo::new();
+        let repo = Repo::open(dir.path()).unwrap();
         let path = dir.path().join(".claude/settings.local.json");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         for bad in [
@@ -807,7 +1485,7 @@ mod tests {
         ] {
             fs::write(&path, bad).unwrap();
             assert!(
-                matches!(install_hook(dir.path()), Err(Error::Operational(_))),
+                matches!(change_hook(&repo, false, true), Err(Error::Operational(_))),
                 "{bad}"
             );
             assert_eq!(
@@ -830,6 +1508,8 @@ mod tests {
             source: Source::Hook,
             label: "hook abc".into(),
             started_ms: 1_700_000_000_000,
+            ended_ms: None,
+            lifecycle: vec![],
             entries: vec![
                 entry("Bash", json!({"command": "npm test"})),
                 failing,

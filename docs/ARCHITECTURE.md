@@ -150,7 +150,7 @@ Rationale: nothing is written into the user's working tree. Everything is under 
 
 ## Critical invariants
 
-1. Never modify the user's index, HEAD, branches, stash, or working tree except via `restore --apply` or `guard` (observed only) and `adopt` (creates a branch only). Explicit `hook --install` updates `.claude/settings.local.json`.
+1. Never modify the user's index, HEAD, branches, stash, or working tree except via `restore --apply` or `guard` (observed only) and `adopt` (creates a branch only). Explicit `hook --install` or `hook --uninstall --apply` updates `.claude/settings.local.json`. Global hook management writes Claude user settings only with explicit `--global` and `--apply`.
 2. Snapshots use a temporary index (`GIT_INDEX_FILE`), always removed, and fixed author/committer env so user git config is not required. File content is read through `cap-std` handles and written with `git fast-import` blob batches (at most 1024 files / 4 MiB per batch); large files use `hash-object`.
 3. Every destructive path takes a safety snapshot first and prints its id.
 4. Store writes are atomic: write temp file, fsync, rename. `events.jsonl` is append-only and tolerant of a truncated last line.

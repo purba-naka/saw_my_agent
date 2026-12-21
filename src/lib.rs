@@ -12,6 +12,7 @@ pub mod lock;
 pub mod process;
 pub mod race;
 pub mod restore;
+mod retention;
 mod runner;
 pub mod snapshot;
 pub mod store;
