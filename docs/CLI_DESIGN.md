@@ -1,0 +1,153 @@
+# CLI Design
+
+Binary: `saw-my-agent` (alias `sma` is a possible later addition). Global flags: `--json` (machine output), `--json-envelope`, `--repo <path>`. Planned, not yet implemented: `-q/--quiet`, `-v/--verbose`.
+
+Flags marked *planned* below are design intent only; the parser rejects them today. `saw-my-agent <command> --help` is authoritative.
+
+Command set was reduced from the initial TimeFork proposal. Dropped for MVP: `record`, `import`, `branch`, `fork`, `checkout`, `resume`, `replay`, `compare` of branches (replaced by run-based `compare`). `checkpoint` became `snapshot`.
+
+## Config: `saw.toml` (planned, not yet implemented)
+
+No config file is read today (the `toml` crate is not a dependency); all settings come from flags. The sketch below is design intent only.
+
+```toml
+# saw.toml
+[defaults]
+check = "cargo test"
+setup = ""                 # run in each worktree before the agent, e.g. "npm ci"
+timeout_secs = 900
+max_output_bytes = 4096    # per event field kept in events.jsonl
+worktree_dir = ""          # empty = per-OS user data dir
+
+[snapshot]
+warn_file_size_mb = 25
+
+[agents.claude-haiku]
+kind = "claude"
+model = "haiku"
+extra_args = ["--permission-mode", "acceptEdits"]
+
+[agents.maki-default]
+kind = "maki"
+extra_args = ["--yolo"]
+```
+
+Agents are referenced inline as `--agent <kind>[:<model>]`; accepted kinds today are `claude`, `maki`, and the test-only `mock:pass`/`mock:fail` (`src/runner.rs` `validate`). Named agents (`--agent claude-haiku`) are planned with `saw.toml`. Permission-bypass flags are never added silently; they come only from `extra_args` the user wrote.
+
+## MVP commands
+
+### init
+- Purpose: verify git repo, create `.git/saw/` (writing a sample `saw.toml` is planned, not yet implemented).
+- Syntax: `saw-my-agent init` (planned, not yet implemented: `--write-config`)
+- Output: `Initialized saw-my-agent in <repo>/.git/saw`; with `--json`, `{ "schema_version": 1, "state_dir": ... }`.
+- Errors: not a git repo (exit 2); git missing (exit 2).
+- FS changes: `.git/saw/` (writing `saw.toml` is planned). Session changes: none.
+
+### doctor
+- Purpose: check environment and repository health.
+- Syntax: `saw-my-agent doctor [--fix]`
+- Exit: 0 when no check is `fail`; 2 (environment error) otherwise. Outside a Git repository the `repository` check is `fail`, so doctor exits 2.
+- Checks (`src/doctor.rs`): `git` version, `claude`/`maki` presence and version, `repository`, `core.autocrlf`, `core.longpaths` (Windows), `lock`, `temp indexes`, `snapshots` (each snapshot commit and tree, plus each run base, must exist with the right object type; unreadable snapshot refs fail), `runs` (unreadable `run.json` reported), `restore` (interrupted restore journal), `worktrees` (interrupted/active registrations). Each check is `ok`, `warn` or `fail`. A check for ignored dependency folders without `setup` is planned, not implemented.
+- Output: one line per check, `<name> <level> <detail>`; `--json` prints the check list.
+- FS changes: none unless `--fix`, which, under the repository lock, removes only temporary index files matching the tool's own naming shapes; anything else is reported, not removed.
+
+### snapshot
+- Syntax: `saw-my-agent snapshot [-m <message>]`
+- Output: the new snapshot id and summary (see `saw-my-agent snapshot` for the exact format).
+- Warns on stderr for each file >= 50 MiB (`LARGE_FILE_WARN_BYTES`), since it is stored in `.git/objects`.
+- Errors: not a repo; git failure (temp index removed, no ref written); lock held (exit 3).
+- FS changes: new Git objects; the snapshot ref and the latest pointer are published together (atomic ref update) so a failure leaves neither; nothing in the working tree.
+
+### guard
+- Purpose: run any command in place with before/after snapshots.
+- Syntax: `saw-my-agent guard [--timeout <s>] -- <command...>` (summary goes to stderr so the command's stdout stays clean; with `--json` the report is the only stdout content and the wrapped command's stdout is redirected to stderr; internal guard failures exit 70 and name the recovery snapshot)
+- Example: `saw-my-agent guard -- claude -p "refactor utils"`
+- Output:
+```
+before  snap 7f3a9c1
+... command output passes through ...
+after   snap b21e4d0
+changed: 4 modified, 2 created, 1 deleted
+  D  scripts/old.sh
+  M  src/lib.rs
+undo:   saw-my-agent restore 7f3a9c1 --apply
+```
+- Exit code: that of the wrapped command; 124 on `--timeout`; 130 on Ctrl-C; 70 when guard itself fails (e.g. the after-snapshot).
+- FS changes: snapshots only. Limitation: edits you make concurrently are indistinguishable from the agent's.
+
+### log
+- Syntax: `saw-my-agent log [--runs] [-n N]` (`N` >= 1, default 20; `-n 0` is a usage error, exit 2). Planned, not yet implemented: `--snapshots`.
+- Output: snapshots newest first (committer time parsed from the commit ident; unreadable refs are skipped), or with `--runs` every run newest first, where a corrupt/unreadable `run.json` is listed as such.
+
+### show
+- Syntax: `saw-my-agent show <id>` where id is a snapshot id/prefix. (Showing a run or `run/n` is planned; use `compare` for runs.)
+- Output: snapshot id, tree, created time, message, and files changed vs current HEAD.
+
+### diff
+- Syntax: `saw-my-agent diff <a> [<b>]` (b defaults to working tree). Planned, not yet implemented: `--stat`.
+- Purpose: show changes between snapshots/attempt results using `git diff` on the commits.
+
+### restore
+- Syntax: `saw-my-agent restore <snapshot> [--apply] [--delete-new] [--expected-tree <oid>]`
+- Default: print plan (files to overwrite, create, delete) and exit 0 without changes.
+- With `--apply`: safety snapshot, then apply. Files created after the snapshot (present now, absent in the snapshot) are deleted only when `--delete-new` is passed; otherwise they are listed and kept. Files that exist on disk but are ignored by git are never overwritten (reported as skipped). Symlinks and submodule entries are skipped.
+- `--delete-new` requires the full snapshot id (not a prefix or `latest`) and `--expected-tree <oid>` equal to the current-tree id printed by the preview; otherwise usage error (exit 2). This binds deletion to the reviewed plan.
+- Apply stages files outside the worktree; staging on a different filesystem from the worktree is rejected.
+- Errors: conflicts, IO errors (prints safety snapshot id). An interrupted apply is handled by `recover`.
+- Expected FS change: working tree files only; never ignored files.
+
+### recover
+- Syntax: `saw-my-agent recover [--apply]`
+- Previews (default) or applies the rollback of an interrupted `restore --apply` from its journal. Conflicting edits are not overwritten (`Recovery conflict`).
+
+### race
+- Syntax: `saw-my-agent race --prompt <text|@file> --agent <spec>... [--check <cmd>] [--setup <cmd>] [--timeout <s>] [--permission-mode <mode>]`. Planned, not yet implemented: `--keep-raw`, `--keep-worktrees`, `--fail-on-check`.
+- Example:
+```
+saw-my-agent race --prompt "Fix the failing parser test" \
+  --agent claude:haiku --agent maki:sonnet --check "cargo test"
+```
+- Attempts run sequentially (not in parallel), each in its own worktree under the system temp dir.
+- Real agents run non-interactively (`--print --output-format stream-json --verbose`). Without `--permission-mode`, Claude Code refuses edit/Bash tools in that mode, so attempts finish with 0 files (verified with Claude Code 2.1.350). `--permission-mode <mode>` is forwarded verbatim as `--permission-mode` to each real agent (ignored for `mock:*`); the agent validates the value (Claude: acceptEdits, auto, bypassPermissions, manual, dontAsk, plan). The value must be 1-32 ASCII letters, so it can never be read as another flag (usage error, exit 2, before anything starts). Attempts whose result event reports permission denials print a warning and show `denied=N`. Verified with Claude Code (E17): `acceptEdits` allows file edits but refuses the agent's own shell commands (e.g. running tests); `bypassPermissions` allows both, but the worktree is not a sandbox, so the agent can then run any command as you. Observed with Claude Code 2.1.350 (E17, E18; semantics: code.claude.com/docs/en/permission-modes):
+
+| Mode | File edits | Agent's own shell commands | Notes |
+|---|---|---|---|
+| none (Manual) | refused | refused | attempts change nothing |
+| `acceptEdits` | allowed | refused | use `--check` to run tests |
+| `dontAsk` | refused | refused | only reads and pre-approved tools |
+| `auto` | allowed | allowed after classifier review | worked for a 3-minute multi-step task and for subagents |
+| `bypassPermissions` | allowed | allowed | no review; not a sandbox |
+
+- On Windows, `--setup`/`--check` run through `cmd.exe` with `NoDefaultCurrentDirectoryInExePath=1`, so files in the worktree such as `node.cmd` or `test.js` cannot replace the commands you name. Use an explicit path (e.g. `.\scripts\check.cmd`) to run a repository script.
+- Token counts are session totals including subagents (`modelUsage`); `subagents=N` shows how many subagents the main agent started.
+- Output: progress then report as in `compare`.
+- FS changes: snapshot refs, worktrees outside repo, `.git/saw/runs/<id>/`, result refs. User working tree untouched.
+- At least two `--agent` values are required. The prompt is passed to the agent but not stored in `run.json`.
+- Attempt statuses: `completed`, `check_failed`, `setup_failed`, `failed`, `timed_out`, `interrupted`. Exit: 130 if interrupted, 124 if any attempt timed out, 1 if any attempt is not `completed`, else 0.
+
+### compare
+- Syntax: `saw-my-agent compare [<run_id>] [--json]` (defaults to latest run)
+- Output: `Run <id>  base <snap>` then one line per attempt: `<id>/<n>  <agent>  <status>  check=PASS|FAIL|-  <files|?> files  tokens=<in>/<out>  cost=<$|unknown>  <ms>ms`. Unknown values print `?`/`unknown`, never 0.
+- No ranking or verdict is computed today (planned).
+
+### adopt
+- Syntax: `saw-my-agent adopt <run_id>/<n> [--branch <name>]`
+- Default branch name: `saw/<run_id>-<n>`.
+- Applies the attempt's delta (baseline -> result) on the base snapshot's parent commit and creates a branch there; rejects deltas overlapping pre-existing dirty edits. Does not checkout. Existing branch: `git branch` fails (exit 1).
+- Output: `Created branch <name> (not checked out)`.
+
+### clean
+- Syntax: `saw-my-agent clean [--runs] [--older-than <age>] [--apply]` (age like `30s`, `10m`, `2h`, `7d`; default no age filter)
+- Dry-run default. Without `--runs`: removes registered, finished worktrees confirmed by `git worktree list`. With `--runs`: removes readable run directories and their `refs/saw/runs/<id>/*` with no active worktree (a `cleanup.json` marker makes interrupted cleanup resumable). Snapshot refs are never removed. Objects are reclaimed by `git gc`.
+
+## Machine output
+
+`--json` prints one JSON document (JSON lines streaming via `--json-stream` is planned, not yet implemented). Field names follow the structs in DATA_MODEL.md. Human output may change between versions; JSON is versioned via `schema_version`. Existing top-level arrays are kept unversioned for compatibility; pass `--json-envelope` (requires `--json`) to receive `{ "schema_version": 1, "data": ... }`. `--json init` prints `{ "schema_version": 1, "state_dir": ... }`.
+
+## Exit codes
+
+From `Error::exit_code` (`src/error.rs`) and process outcomes (`src/process.rs`): 0 success; 1 operational failure (git, IO, JSON, unsafe path, snapshot not found/ambiguous, `Error::Operational`); 2 usage or environment error (git missing, not a repo, bad args, doctor with any `fail`); 3 lock held; 70 internal `guard` failure (`Error::Guard`); 124 timeout; 130 interrupted (Ctrl-C); otherwise the wrapped command's code for `guard`. Exit 4 for `race --fail-on-check` is planned, not implemented.
+
+## Future TUI
+
+Ratatui viewer for `log` and `compare` is a post-MVP idea; not justified until the data model is stable.

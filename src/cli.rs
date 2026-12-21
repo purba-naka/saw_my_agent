@@ -1,0 +1,129 @@
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "saw-my-agent",
+    version,
+    about = "Run coding agents safely, then compare their results fairly."
+)]
+pub struct Cli {
+    /// Print machine-readable JSON instead of human output.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    #[arg(
+        long,
+        global = true,
+        requires = "json",
+        help = "Wrap --json output in a versioned data envelope"
+    )]
+    pub json_envelope: bool,
+
+    /// Repository path (default: current directory).
+    #[arg(long, global = true, value_name = "PATH")]
+    pub repo: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    #[command(about = "Run agents in separate worktrees (sequentially)")]
+    Race {
+        #[arg(long,value_parser=clap::value_parser!(u64).range(1..))]
+        timeout: Option<u64>,
+        #[arg(long)]
+        prompt: String,
+        #[arg(long = "agent", required = true)]
+        agents: Vec<String>,
+        #[arg(long)]
+        check: Option<String>,
+        #[arg(long)]
+        setup: Option<String>,
+        /// Forwarded as `--permission-mode` to real agents (e.g. acceptEdits).
+        /// Without it, non-interactive agents usually refuse edits.
+        #[arg(long)]
+        permission_mode: Option<String>,
+    },
+    Compare {
+        id: Option<String>,
+    },
+    Adopt {
+        attempt: String,
+        #[arg(long)]
+        branch: Option<String>,
+    },
+    /// Create the tool's state directory inside .git.
+    Init,
+    /// Check the environment and repository health.
+    Doctor {
+        /// Remove stale temporary files.
+        #[arg(long)]
+        fix: bool,
+    },
+    /// Capture the working tree (including untracked files) as a snapshot.
+    Snapshot {
+        #[arg(short, long)]
+        message: Option<String>,
+    },
+    /// List snapshots, newest first.
+    Log {
+        /// Maximum number of entries to list (at least 1).
+        #[arg(short = 'n', long, default_value_t = 20,
+              value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
+        limit: usize,
+        /// List race runs instead of snapshots.
+        #[arg(long)]
+        runs: bool,
+    },
+    /// Show details of one snapshot.
+    Show {
+        id: String,
+    },
+    /// Show file changes between two snapshots, or a snapshot and the working tree.
+    Diff {
+        a: String,
+        b: Option<String>,
+    },
+    /// Make the working tree match a snapshot. Dry run unless --apply.
+    Restore {
+        #[arg(long, requires = "delete_new")]
+        expected_tree: Option<String>,
+        id: String,
+        /// Actually modify files (a safety snapshot is taken first).
+        #[arg(long)]
+        apply: bool,
+        /// Also delete files created after the snapshot.
+        #[arg(long)]
+        delete_new: bool,
+    },
+    #[command(about = "Preview or apply rollback of an interrupted restore")]
+    Recover {
+        #[arg(long)]
+        apply: bool,
+    },
+    #[command(
+        about = "Preview or remove finished, verified race worktrees (or, with --runs, run records)"
+    )]
+    Clean {
+        /// Only consider entries at least this old (e.g. 30s, 10m, 2h, 7d).
+        #[arg(long)]
+        older_than: Option<String>,
+        /// Actually remove eligible entries (dry run otherwise).
+        #[arg(long)]
+        apply: bool,
+        /// Clean run records (.git/saw/runs) instead of worktrees.
+        #[arg(long)]
+        runs: bool,
+    },
+    /// Snapshot, run a command in place, snapshot again, and summarize changes.
+    Guard {
+        #[arg(long,value_parser=clap::value_parser!(u64).range(1..))]
+        timeout: Option<u64>,
+        #[arg(required = true, allow_hyphen_values = true, last = true)]
+        command: Vec<String>,
+    },
+}

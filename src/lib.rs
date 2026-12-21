@@ -1,0 +1,20 @@
+//! saw_my_agent: run coding agents safely, then compare their results fairly.
+
+pub mod cli;
+pub mod commands;
+pub mod diff;
+pub mod doctor;
+pub mod error;
+pub mod git;
+pub mod guard;
+pub mod lock;
+pub mod process;
+pub mod race;
+pub mod restore;
+mod runner;
+pub mod snapshot;
+pub mod store;
+pub mod timefmt;
+pub mod workspace;
+
+pub use error::{Error, Result};

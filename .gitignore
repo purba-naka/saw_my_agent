@@ -1,0 +1,14 @@
+/target
+
+# Internal planning, research and audit notes (kept locally, not published)
+/docs/AUDIT.md
+/docs/RUST_LEARNING.md
+/docs/RESEARCH.md
+/docs/COMPETITORS.md
+/docs/VISION.md
+/docs/PRODUCT.md
+/docs/IMPLEMENTATION_PLAN.md
+/docs/HARDENING_PLAN.md
+/docs/OPEN_QUESTIONS.md
+/docs/ROADMAP.md
+/docs/FEASIBILITY.md
