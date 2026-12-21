@@ -97,7 +97,8 @@ Notes:
 | `snapshot [-m msg]` | Capture the working tree, including untracked files, as Git objects |
 | `log [-n N] [--runs]` | List snapshots or race runs, newest first |
 | `activity [session] [--text [--expand]]` | Browse every tool call agents made (interactive; `--text` for plain output) |
-| `hook [--install \| --print-config]` | Record Claude Code tool calls (called by Claude Code); set the hook up |
+| `activity --storage \| --prune-days N [--apply --expected T] \| --recover-prune` | Hook log sizes; preview or quarantine old closed sessions; roll back an interrupted quarantine |
+| `hook [--install \| --uninstall [--apply] \| --status \| --print-config] [--global]` | Record Claude Code activity (called by Claude Code); install, check or remove the hook per repository or for all repositories |
 | `show [--patch]` | What the last guard session changed (add `--patch` for the content) |
 | `show <id>` / `diff <a> [<b>]` | Inspect a snapshot or compare two |
 | `restore <id> [--apply]` | Make the working tree match a snapshot (dry run by default) |

@@ -86,11 +86,7 @@ fn clean(s: &str) -> String {
 }
 
 fn fmt_duration(ms: u64) -> String {
-    if ms < 1000 {
-        format!("{ms}ms")
-    } else {
-        format!("{:.1}s", ms as f64 / 1000.0)
-    }
+    crate::activity::format_duration(ms)
 }
 
 fn clock(ts_ms: u64) -> String {
@@ -135,20 +131,37 @@ fn fit(text: &str, width: usize) -> String {
     out
 }
 
+/// Wraps at spaces where possible; continuation lines are indented two
+/// columns past the original line so `key: value` blocks stay readable.
 fn wrap(text: &str, width: usize, out: &mut Vec<String>) {
+    let width = width.max(8);
     for raw in text.split('\n') {
-        let mut part = String::new();
+        let indent = raw.len() - raw.trim_start_matches(' ').len();
+        let pad = " ".repeat((indent + 2).min(width / 2));
+        let mut line = String::new();
         let mut used = 0;
-        for g in Line::raw(raw).styled_graphemes(Style::default()) {
-            let n = Span::raw(g.symbol).width();
-            if used + n > width.max(2) {
-                out.push(std::mem::take(&mut part));
-                used = 0;
+        for word in raw.split_inclusive(' ') {
+            let visible = Line::raw(word.trim_end_matches(' ')).width();
+            if used + visible > width && !line.trim().is_empty() {
+                out.push(line.trim_end().to_string());
+                line = pad.clone();
+                used = pad.len();
             }
-            used += n;
-            part.push_str(g.symbol);
+            for g in Line::raw(word).styled_graphemes(Style::default()) {
+                let n = Span::raw(g.symbol).width();
+                if used + n > width {
+                    if g.symbol == " " {
+                        continue;
+                    }
+                    out.push(std::mem::take(&mut line));
+                    line = pad.clone();
+                    used = pad.len();
+                }
+                used += n;
+                line.push_str(g.symbol);
+            }
         }
-        out.push(part);
+        out.push(line.trim_end().to_string());
     }
 }
 
@@ -174,7 +187,13 @@ fn duration(e: &Entry) -> Option<u64> {
 fn columns(width: usize, row: Option<(&Entry, bool)>, root: &std::path::Path) -> Line<'static> {
     let mut cells = Vec::new();
     let wide = width >= 72;
-    let tool_width = if wide { 16 } else { (width / 4).min(12) };
+    let tool_width = if width >= 110 {
+        20
+    } else if wide {
+        16
+    } else {
+        (width / 4).min(12)
+    };
     let show_duration = width >= 48;
     let mut fields = vec![
         (2, ""),
@@ -256,6 +275,20 @@ fn columns(width: usize, row: Option<(&Entry, bool)>, root: &std::path::Path) ->
     Line::from(cells)
 }
 
+fn subagent_label(e: &Entry) -> String {
+    if !e.subagent {
+        return "no".into();
+    }
+    let mut label = String::from("yes");
+    if let Some(kind) = &e.agent_type {
+        label.push_str(&format!(" · {}", clean(kind)));
+    }
+    if let Some(id) = &e.agent_id {
+        label.push_str(&format!(" · id {}", id.chars().take(8).collect::<String>()));
+    }
+    label
+}
+
 fn detail_lines(e: &Entry, width: usize) -> Vec<String> {
     let mut out = Vec::new();
     let status = state(e);
@@ -268,7 +301,7 @@ fn detail_lines(e: &Entry, width: usize) -> Vec<String> {
             duration(e).map_or("unknown".to_string(), fmt_duration)
         ),
         format!("time: {}", utc(e.ts_ms / 1000)),
-        format!("subagent: {}", if e.subagent { "yes" } else { "no" }),
+        format!("subagent: {}", subagent_label(e)),
     ];
     if let Some(err) = &e.error {
         head.push(format!("error: {}", clean(err)));
@@ -378,6 +411,30 @@ impl App {
                 Span::styled(format!("  {}", utc(s.started_ms / 1000)), dim()),
                 Span::raw(format!("  {} calls", vis.len())),
             ];
+            let agents: HashSet<&str> = vis
+                .iter()
+                .filter_map(|&i| s.entries[i].agent_id.as_deref())
+                .collect();
+            if !agents.is_empty() {
+                spans.push(Span::styled(
+                    format!(
+                        "  {} subagent{}",
+                        agents.len(),
+                        if agents.len() == 1 { "" } else { "s" }
+                    ),
+                    Style::default().fg(Color::LightBlue),
+                ));
+            }
+            if let Some(took) = s
+                .ended_ms
+                .and_then(|end| end.checked_sub(s.started_ms))
+                .filter(|_| s.started_ms > 0)
+            {
+                spans.push(Span::styled(
+                    format!("  ended after {}", fmt_duration(took)),
+                    dim(),
+                ));
+            }
             if failed > 0 {
                 spans.push(Span::styled(
                     format!("  {failed} failed"),
@@ -985,6 +1042,7 @@ mod tests {
             state: None,
             call_id: None,
             agent_id: None,
+            agent_type: None,
             guard_id: None,
         }
     }
@@ -1220,6 +1278,50 @@ mod tests {
         }
         assert!(detail_lines(&e, 80).iter().any(|l| l == "second"));
         assert_eq!(Line::raw(fit("中文中文", 5)).width(), 5);
+    }
+
+    #[test]
+    fn details_wrap_at_words_with_an_indent() {
+        let mut out = Vec::new();
+        wrap("  prompt: alpha beta gamma delta epsilon", 20, &mut out);
+        assert!(out.len() > 1);
+        for l in &out {
+            assert!(Line::raw(l.as_str()).width() <= 20, "{l:?}");
+        }
+        assert!(out[1..].iter().all(|l| l.starts_with("    ")), "{out:?}");
+        let words: Vec<&str> = out.iter().flat_map(|l| l.split_whitespace()).collect();
+        assert_eq!(
+            words,
+            ["prompt:", "alpha", "beta", "gamma", "delta", "epsilon"]
+        );
+        let mut long = Vec::new();
+        wrap(&"x".repeat(50), 12, &mut long);
+        assert!(long.iter().all(|l| Line::raw(l.as_str()).width() <= 12));
+        assert_eq!(long.concat().replace(' ', ""), "x".repeat(50));
+    }
+
+    #[test]
+    fn subagents_show_their_kind_and_sessions_their_length() {
+        let mut sessions = fixture();
+        sessions[0].ended_ms = Some(sessions[0].started_ms + 132_000);
+        let e = &mut sessions[0].entries[0];
+        e.subagent = true;
+        e.agent_id = Some("a1b2c3d4e5".into());
+        e.agent_type = Some("general-purpose".into());
+        let detail = detail_lines(e, 80);
+        assert!(detail.contains(&"subagent: yes · general-purpose · id a1b2c3d4".to_string()));
+        let app = App::new(sessions);
+        let head = &texts(&app)[0];
+        assert!(
+            head.contains("1 subagent") && head.contains("ended after 2m12s"),
+            "{head}"
+        );
+        let row = columns(
+            120,
+            Some((&app.sessions[0].entries[0], false)),
+            std::path::Path::new(""),
+        );
+        assert!(row.to_string().contains("↳ Read"));
     }
 
     #[test]

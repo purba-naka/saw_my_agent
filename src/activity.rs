@@ -34,6 +34,9 @@ pub struct Entry {
     pub call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
+    /// Subagent kind such as `general-purpose`, when the agent reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard_id: Option<String>,
     pub v: u32,
@@ -263,6 +266,7 @@ impl Recorder {
             state: Some("running".into()),
             call_id: identifier(id),
             agent_id: None,
+            agent_type: None,
             guard_id: None,
             v: 1,
             ts_ms: now_ms(),
@@ -319,6 +323,16 @@ const EVENTS: [&str; 7] = [
     "SubagentStop",
     "SessionEnd",
 ];
+
+/// Agent kinds may be plugin-scoped (`plugin:reviewer`), so `:` and `.` are allowed.
+fn agent_name(name: &str) -> Option<String> {
+    (!name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.')))
+    .then(|| name.to_owned())
+}
 
 fn identifier(id: &str) -> Option<String> {
     (!id.is_empty()
@@ -429,7 +443,7 @@ pub fn record_scoped_hook(payload: &[u8], start: &Path, global: bool) -> Result<
         session_id: session.into(),
         ts_ms: now_ms(),
         agent_id: v["agent_id"].as_str().and_then(identifier),
-        agent_type: v["agent_type"].as_str().and_then(identifier),
+        agent_type: v["agent_type"].as_str().and_then(agent_name),
         guard_id: crate::guard::current_guard_id(&repo),
     };
     if is_tool {
@@ -455,6 +469,7 @@ pub fn record_scoped_hook(payload: &[u8], start: &Path, global: bool) -> Result<
             state: Some(state.into()),
             call_id: v["tool_use_id"].as_str().and_then(identifier),
             agent_id: lifecycle.agent_id.clone(),
+            agent_type: lifecycle.agent_type.clone(),
             guard_id: lifecycle.guard_id.clone(),
         };
         let mut record = serde_json::to_value(entry)?;
@@ -527,6 +542,10 @@ fn read_log(path: &Path, session: Option<&str>, limit: u64) -> Result<Log> {
     let mut log = Log::default();
     let mut calls = HashMap::new();
     let mut open = 0usize;
+    // Claude Code can report one subagent stop several times; keep the first.
+    let mut kinds: HashMap<String, String> = HashMap::new();
+    let mut started: std::collections::HashSet<String> = Default::default();
+    let mut stopped: std::collections::HashSet<String> = Default::default();
     for line in data
         .split(|b| *b == b'\n')
         .filter(|l| !l.iter().all(u8::is_ascii_whitespace))
@@ -568,6 +587,21 @@ fn read_log(path: &Path, session: Option<&str>, limit: u64) -> Result<Log> {
                     if mark.event == "SessionStart" {
                         log.ended = None;
                     }
+                    if let (Some(id), Some(kind)) = (&mark.agent_id, &mark.agent_type) {
+                        kinds.entry(id.clone()).or_insert_with(|| kind.clone());
+                    }
+                    let repeated = match (mark.event.as_str(), &mark.agent_id) {
+                        ("SubagentStart", Some(id)) => !started.insert(id.clone()),
+                        ("SubagentStop", Some(id)) => !stopped.insert(id.clone()),
+                        ("SubagentStop", None) => {
+                            started.iter().all(|id| stopped.contains(id))
+                                && log.lifecycle.iter().any(|m| m.event == "SubagentStop")
+                        }
+                        _ => false,
+                    };
+                    if repeated {
+                        continue;
+                    }
                     log.lifecycle.push(mark);
                     continue;
                 }
@@ -604,6 +638,9 @@ fn read_log(path: &Path, session: Option<&str>, limit: u64) -> Result<Log> {
                         e.duration_ms = e.ts_ms.checked_sub(old.ts_ms);
                     }
                     e.ts_ms = old.ts_ms.min(e.ts_ms);
+                    if e.agent_type.is_none() {
+                        e.agent_type = old.agent_type.take();
+                    }
                     *old = e;
                 }
                 continue;
@@ -620,6 +657,11 @@ fn read_log(path: &Path, session: Option<&str>, limit: u64) -> Result<Log> {
         log.entries.push(e);
     }
     for e in &mut log.entries {
+        if e.agent_type.is_none()
+            && let Some(id) = &e.agent_id
+        {
+            e.agent_type = kinds.get(id).cloned();
+        }
         if e.state.as_deref() == Some("running") && (log.ended.is_some() || e.call_id.is_none()) {
             e.state = Some("unknown".into());
         }
@@ -1092,6 +1134,15 @@ fn change_settings(
     Ok(report)
 }
 
+/// `850ms`, `3.5s`, `2m12s`: one format for the browser and the text outline.
+pub fn format_duration(ms: u64) -> String {
+    match ms {
+        0..1000 => format!("{ms}ms"),
+        1000..60_000 => format!("{:.1}s", ms as f64 / 1000.0),
+        _ => format!("{}m{:02}s", ms / 60_000, ms % 60_000 / 1000),
+    }
+}
+
 /// Plain or coloured outline of the sessions for non-interactive use.
 /// `expand` adds the full input of every call.
 pub fn render_text(sessions: &[Session], expand: bool, colour: bool) -> String {
@@ -1147,14 +1198,19 @@ pub fn render_text(sessions: &[Session], expand: bool, colour: bool) -> String {
             } else {
                 shown_tool
             };
+            let kind = e.agent_type.as_deref().map_or(String::new(), |k| {
+                format!(" [{}]", crate::error::sanitize_diagnostic(k, 128))
+            });
             out.push_str(&format!(
-                "  {} {} {}{}  {}{}\n",
+                "  {} {} {}{}{}  {}{}\n",
                 paint(colour, style::DIM, time),
                 paint(colour, color, mark),
                 if e.subagent { "\u{21b3} " } else { "" },
                 tool,
+                kind,
                 describe(e),
-                e.duration_ms.map_or(String::new(), |d| format!("  {d}ms")),
+                e.duration_ms
+                    .map_or(String::new(), |d| format!("  {}", format_duration(d))),
             ));
             if expand {
                 if let Some(err) = &e.error {
@@ -1208,6 +1264,7 @@ mod tests {
             state: None,
             call_id: None,
             agent_id: None,
+            agent_type: None,
             guard_id: None,
             v: 1,
             ts_ms: 1,
@@ -1258,6 +1315,71 @@ mod tests {
         assert_eq!(entries[2].ok, None, "no result seen: unknown, not success");
         assert_eq!(mcp_server(&entries[2].tool), Some("github"));
         assert!(is_mcp(&entries[2].tool) && !is_mcp("Bash"));
+    }
+
+    #[test]
+    fn repeated_subagent_stops_collapse_and_calls_learn_the_agent_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let line = |extra: Value| {
+            let mut v = json!({"v": 2, "session_id": "s", "ts_ms": 1});
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            v.to_string() + "\n"
+        };
+        let text = [
+            json!({"event": "SessionStart"}),
+            json!({"event": "SubagentStart", "agent_id": "a1", "agent_type": "general-purpose"}),
+            json!({"event": "PreToolUse", "tool": "Read", "input": null, "call_id": "c1", "agent_id": "a1", "subagent": true, "state": "running"}),
+            json!({"event": "PostToolUse", "tool": "Read", "input": null, "call_id": "c1", "agent_id": "a1", "subagent": true, "state": "success", "ok": true}),
+            json!({"event": "SubagentStop", "agent_id": "a1", "agent_type": "general-purpose"}),
+            json!({"event": "SubagentStop", "agent_id": "a1"}),
+            json!({"event": "SubagentStop"}),
+            json!({"event": "SessionEnd"}),
+        ]
+        .into_iter()
+        .map(line)
+        .collect::<String>();
+        fs::write(&path, text).unwrap();
+        let log = read_log(&path, Some("s"), READ_LIMIT).unwrap();
+        let events: Vec<_> = log.lifecycle.iter().map(|m| m.event.as_str()).collect();
+        assert_eq!(
+            events,
+            [
+                "SessionStart",
+                "SubagentStart",
+                "SubagentStop",
+                "SessionEnd"
+            ]
+        );
+        assert_eq!(log.entries.len(), 1);
+        assert_eq!(
+            log.entries[0].agent_type.as_deref(),
+            Some("general-purpose")
+        );
+        assert_eq!(log.entries[0].state.as_deref(), Some("success"));
+
+        fs::write(&path, line(json!({"event": "SubagentStop"}))).unwrap();
+        let alone = read_log(&path, Some("s"), READ_LIMIT).unwrap();
+        assert_eq!(
+            alone.lifecycle.len(),
+            1,
+            "a lone stop is evidence, not a duplicate"
+        );
+    }
+
+    #[test]
+    fn durations_and_agent_kinds_are_readable() {
+        assert_eq!(format_duration(850), "850ms");
+        assert_eq!(format_duration(3_500), "3.5s");
+        assert_eq!(format_duration(132_000), "2m12s");
+        assert_eq!(
+            agent_name("my-plugin:reviewer").as_deref(),
+            Some("my-plugin:reviewer")
+        );
+        assert_eq!(agent_name("two words"), None);
+        assert_eq!(agent_name(""), None);
     }
 
     #[test]
