@@ -92,7 +92,7 @@ pub fn list(repo: &Repo) -> Result<Vec<RunSummary>> {
         if !entry.file_type().map_err(io)?.is_dir() {
             continue;
         }
-        let summary = match fs::read(&path)
+        let summary = match read_record(&path)
             .ok()
             .and_then(|d| serde_json::from_slice::<Run>(&d).ok())
         {
@@ -121,6 +121,31 @@ pub fn list(repo: &Repo) -> Result<Vec<RunSummary>> {
     }
     out.sort_by(|a, b| b.id.cmp(&a.id));
     Ok(out)
+}
+
+/// Largest `run.json` read; real records are a few KiB.
+const MAX_RUN_RECORD: u64 = 1024 * 1024;
+
+/// Reads a run record: a regular file (no link) of at most 1 MiB.
+fn read_record(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let invalid = || Error::Operational("Invalid run record".into());
+    let meta = fs::symlink_metadata(path).map_err(io)?;
+    if !meta.is_file() || crate::doctor::is_link(&meta) {
+        return Err(invalid());
+    }
+    let file = fs::File::open(path).map_err(io)?;
+    if !file.metadata().map_err(io)?.is_file() {
+        return Err(invalid());
+    }
+    let mut data = Vec::new();
+    file.take(MAX_RUN_RECORD + 1)
+        .read_to_end(&mut data)
+        .map_err(io)?;
+    if data.len() as u64 > MAX_RUN_RECORD {
+        return Err(Error::Operational("Run record exceeds 1 MiB".into()));
+    }
+    Ok(data)
 }
 
 impl Run {
@@ -636,7 +661,7 @@ pub fn load(repo: &Repo, id: Option<&str>) -> Result<Run> {
     if !valid_run_id(&id) {
         return Err(Error::Usage("Invalid run id".into()));
     }
-    let run: Run = serde_json::from_slice(&fs::read(root.join(&id).join("run.json")).map_err(io)?)?;
+    let run: Run = serde_json::from_slice(&read_record(&root.join(&id).join("run.json"))?)?;
     if !run.valid_for(&id) {
         return Err(Error::Operational("Invalid run record".into()));
     }
@@ -656,15 +681,16 @@ pub fn attempt_trees(repo: &Repo, id: &str, n: usize) -> Result<(String, String)
             a.status
         )));
     };
-    let pinned = |reference: String| {
-        repo.git()
-            .run(&["show-ref", "--verify", "--hash", &reference])
-            .map(|s| s.trim().to_owned())
-            .unwrap_or_default()
+    // A missing ref is missing evidence; any other Git failure is reported
+    // as itself, not disguised as a mismatch.
+    let pinned_result = repo.git().ref_target(&format!("refs/saw/runs/{id}/{n}"))?;
+    let pinned_baseline = repo.git().ref_target(&baseline_ref(id, n))?;
+    let (Some(pinned_result), Some(pinned_baseline)) = (pinned_result, pinned_baseline) else {
+        return Err(Error::Operational(format!(
+            "Evidence refs for attempt {n} are missing; the run record is not trusted"
+        )));
     };
-    if pinned(format!("refs/saw/runs/{id}/{n}")) != result
-        || pinned(baseline_ref(id, n)) != baseline
-    {
+    if pinned_result != result || pinned_baseline != baseline {
         return Err(Error::Operational(
             "Run record does not match its evidence refs".into(),
         ));
@@ -1010,4 +1036,63 @@ fn pretty_table_keeps_unknowns_and_colours_status() {
     assert!(out.contains("[31mfailed"), "{out:?}");
     assert!(out.contains("TOKENS in/out") && out.contains("mock:fail"));
     assert!(out.contains("unknown"), "mock cost is unknown, not 0");
+}
+
+#[cfg(test)]
+#[test]
+fn oversized_or_linked_run_records_are_rejected() {
+    let t = common::TempRepo::new();
+    t.write("a", "1");
+    t.commit_all("base");
+    let repo = Repo::open(t.path()).unwrap();
+    let run = execute(
+        &repo,
+        &["mock:pass".into(), "mock:pass".into()],
+        "p",
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let record = repo.saw_dir().join("runs").join(&run.id).join("run.json");
+    let mut data = fs::read(&record).unwrap();
+    // Still valid JSON (trailing whitespace), but over the cap.
+    data.resize(MAX_RUN_RECORD as usize + 1, b' ');
+    fs::write(&record, &data).unwrap();
+    let err = load(&repo, Some(&run.id)).err().unwrap();
+    assert!(err.to_string().contains("1 MiB"), "{err}");
+    assert!(!list(&repo).unwrap()[0].readable);
+    fs::remove_file(&record).unwrap();
+    fs::create_dir(&record).unwrap();
+    assert!(
+        load(&repo, Some(&run.id)).is_err(),
+        "a directory is not a record"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn attempt_trees_tells_missing_evidence_from_git_errors() {
+    let t = common::TempRepo::new();
+    t.write("a", "1");
+    t.commit_all("base");
+    let repo = Repo::open(t.path()).unwrap();
+    let run = execute(
+        &repo,
+        &["mock:pass".into(), "mock:pass".into()],
+        "p",
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(attempt_trees(&repo, &run.id, 1).is_ok());
+    t.git(&["update-ref", "-d", &baseline_ref(&run.id, 1)]);
+    let missing = attempt_trees(&repo, &run.id, 1).err().unwrap().to_string();
+    assert!(
+        missing.contains("missing") && !missing.contains("does not match"),
+        "{missing}"
+    );
 }

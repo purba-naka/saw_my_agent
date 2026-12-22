@@ -25,26 +25,36 @@ pub struct Git {
     root: PathBuf,
 }
 
+/// Variables removed from every Git call and child command so the caller's
+/// environment cannot redirect them to another repository or change how
+/// paths and pathspecs are read (`GIT_LITERAL_PATHSPECS=1` would silently
+/// empty `:(literal)` lookups, for example).
+pub(crate) const ISOLATED_ENV: [&str; 21] = [
+    "GIT_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_NAMESPACE",
+    "GIT_SHALLOW_FILE",
+    "GIT_GRAFT_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_INTERNAL_SUPER_PREFIX",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+];
+
 pub(crate) fn isolate_repository(cmd: &mut Command) {
-    for key in [
-        "GIT_DIR",
-        "GIT_INDEX_FILE",
-        "GIT_WORK_TREE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_CONFIG",
-        "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_NAMESPACE",
-        "GIT_SHALLOW_FILE",
-        "GIT_GRAFT_FILE",
-        "GIT_NO_REPLACE_OBJECTS",
-        "GIT_REPLACE_REF_BASE",
-        "GIT_PREFIX",
-        "GIT_INTERNAL_SUPER_PREFIX",
-        "GIT_IMPLICIT_WORK_TREE",
-    ] {
+    for key in ISOLATED_ENV {
         cmd.env_remove(key);
     }
 }
@@ -273,20 +283,35 @@ impl Git {
         self.run(&["diff", "--no-ext-diff", "--no-textconv", "--no-color", a, b])
     }
 
-    /// Unified diff of one path between two trees. The pathspec is literal,
-    /// so names containing `*`, `:` or a leading `-` are never interpreted.
-    pub fn diff_patch_path(&self, a: &str, b: &str, path: &str) -> Result<String> {
-        let spec = format!(":(literal){path}");
-        self.run(&[
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            a,
-            b,
-            "--",
-            &spec,
-        ])
+    /// Raw unified diff between two blob IDs. No pathspec is involved, so a
+    /// path can never match a directory prefix. Bytes, because file content
+    /// need not be UTF-8.
+    pub(crate) fn diff_blobs(&self, a: &str, b: &str) -> Result<Vec<u8>> {
+        self.run_bytes(&["diff", "--no-ext-diff", "--no-textconv", "--no-color", a, b])
+    }
+
+    /// Raw content of a blob.
+    pub(crate) fn blob_bytes(&self, oid: &str) -> Result<Vec<u8>> {
+        self.run_bytes(&["cat-file", "blob", oid])
+    }
+
+    /// Object an exact ref points to, or `None` when the ref does not exist.
+    /// Other Git failures (corrupt refs, bad repository) stay errors.
+    pub(crate) fn ref_target(&self, reference: &str) -> Result<Option<String>> {
+        let out = self.raw(&["show-ref", "--verify", "--quiet", reference], &[])?;
+        match out.code {
+            0 => {}
+            1 if out.stderr.is_empty() => return Ok(None),
+            code => {
+                return Err(Error::Git {
+                    args: sanitize_diagnostic(&format!("show-ref --verify {reference}"), 1024),
+                    code,
+                    stderr: diagnostic(&out.stderr),
+                });
+            }
+        }
+        let oid = self.run(&["show-ref", "--verify", "--hash", reference])?;
+        Ok(Some(oid.trim().to_owned()))
     }
 
     /// Size in bytes of a stored object.
@@ -443,6 +468,72 @@ mod tests {
         assert!(git.head_commit().is_err());
         fs::write(branch, "1".repeat(git.empty_tree().unwrap().len())).unwrap();
         assert!(git.head_commit().is_err());
+    }
+
+    #[test]
+    fn pathspec_and_repository_env_is_removed() {
+        let mut cmd = Command::new("git");
+        for key in ISOLATED_ENV {
+            cmd.env(key, "1");
+        }
+        isolate_repository(&mut cmd);
+        let removed: Vec<_> = cmd.get_envs().filter(|(_, v)| v.is_none()).collect();
+        for key in [
+            "GIT_LITERAL_PATHSPECS",
+            "GIT_GLOB_PATHSPECS",
+            "GIT_NOGLOB_PATHSPECS",
+            "GIT_ICASE_PATHSPECS",
+            "GIT_DIR",
+        ] {
+            assert!(
+                removed.iter().any(|(k, _)| *k == OsStr::new(key)),
+                "{key} not removed"
+            );
+        }
+        let git = Git {
+            root: PathBuf::from("."),
+        };
+        let built = git.command(&["status"], &[]);
+        assert!(
+            built
+                .get_envs()
+                .any(|(k, v)| k == OsStr::new("GIT_LITERAL_PATHSPECS") && v.is_none())
+        );
+    }
+
+    #[test]
+    fn ref_target_tells_missing_from_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = Git {
+            root: dir.path().into(),
+        };
+        git.run(&["init", "-b", "main"]).unwrap();
+        assert_eq!(git.ref_target("refs/saw/x").unwrap(), None);
+        let tree = git.empty_tree().unwrap();
+        let who = OsStr::new("t");
+        let ident = [
+            ("GIT_AUTHOR_NAME", who),
+            ("GIT_AUTHOR_EMAIL", who),
+            ("GIT_COMMITTER_NAME", who),
+            ("GIT_COMMITTER_EMAIL", who),
+        ];
+        let commit = git
+            .run_env(&["commit-tree", &tree, "-m", "m"], &ident)
+            .unwrap();
+        git.run(&["update-ref", "refs/saw/x", commit.trim()])
+            .unwrap();
+        assert_eq!(
+            git.ref_target("refs/saw/x").unwrap().as_deref(),
+            Some(commit.trim())
+        );
+        let outside = tempfile::tempdir().unwrap();
+        let broken = Git {
+            root: outside.path().into(),
+        };
+        assert!(
+            broken.ref_target("refs/saw/x").is_err(),
+            "a Git failure is not a missing ref"
+        );
     }
 
     #[test]

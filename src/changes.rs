@@ -5,6 +5,8 @@
 //! command (edits by the user included); a race attempt's cover its own
 //! worktree.
 
+use std::collections::HashMap;
+
 use serde::Serialize;
 
 use crate::activity::{Session, Source};
@@ -69,14 +71,30 @@ pub fn guard_ids(session: &Session) -> Vec<String> {
 /// Change sets for a session. Never fails: each problem becomes a note.
 /// `snapshots` is `snapshot::list(repo)`, passed in so callers list once.
 pub fn for_session(repo: &Repo, session: &Session, snapshots: &[Snapshot]) -> Vec<ChangeSet> {
+    for_session_cached(repo, session, snapshots, &mut HashMap::new())
+}
+
+/// Like `for_session`, reusing sets already computed in `cache` (keyed by
+/// origin) so a guard shared by several sessions is diffed once per
+/// invocation. Only for one-shot callers: entries never expire.
+pub fn for_session_cached(
+    repo: &Repo,
+    session: &Session,
+    snapshots: &[Snapshot],
+    cache: &mut HashMap<String, ChangeSet>,
+) -> Vec<ChangeSet> {
     match session.source {
         Source::Race => {
             let target = session.label.strip_prefix("race ").unwrap_or_default();
-            vec![for_race(repo, target)]
+            vec![cached(cache, format!("race {target}"), || {
+                for_race(repo, target)
+            })]
         }
         Source::Guard => {
             let id = session.label.strip_prefix("guard ").unwrap_or_default();
-            vec![for_guard(repo, id, snapshots)]
+            vec![cached(cache, format!("guard {id}"), || {
+                for_guard(repo, id, snapshots)
+            })]
         }
         Source::Hook => {
             let ids = guard_ids(session);
@@ -88,24 +106,61 @@ pub fn for_session(repo: &Repo, session: &Session, snapshots: &[Snapshot]) -> Ve
                 )];
             }
             ids.iter()
-                .map(|id| for_guard(repo, id, snapshots))
+                .map(|id| {
+                    cached(cache, format!("guard {id}"), || {
+                        for_guard(repo, id, snapshots)
+                    })
+                })
                 .collect()
         }
     }
 }
 
+fn cached(
+    cache: &mut HashMap<String, ChangeSet>,
+    origin: String,
+    compute: impl FnOnce() -> ChangeSet,
+) -> ChangeSet {
+    cache.entry(origin).or_insert_with(compute).clone()
+}
+
+/// Finds a snapshot in the caller's list, then in a fresh listing taken at
+/// most once: the caller's list may predate a guard that started or
+/// finished since.
+fn find_snapshot(
+    repo: &Repo,
+    listed: &[Snapshot],
+    fresh: &mut Option<Vec<Snapshot>>,
+    id: &str,
+) -> Option<Snapshot> {
+    if let Some(s) = listed.iter().find(|s| s.id == id) {
+        return Some(s.clone());
+    }
+    let fresh = fresh.get_or_insert_with(|| crate::snapshot::list(repo).unwrap_or_default());
+    fresh.iter().find(|s| s.id == id).cloned()
+}
+
 fn for_guard(repo: &Repo, id: &str, snapshots: &[Snapshot]) -> ChangeSet {
     let origin = format!("guard {id}");
-    let Some(record) = crate::guard::guard_record(repo, id) else {
+    let Some((record, running)) = crate::guard::guard_status(repo, id) else {
         return ChangeSet::unknown(&origin, None, "Guard record missing or unreadable.".into());
     };
-    let find = |sid: &str| snapshots.iter().find(|s| s.id == sid);
-    let Some(before) = find(&record.before) else {
+    let mut fresh = None;
+    let Some(before) = find_snapshot(repo, snapshots, &mut fresh, &record.before) else {
         return ChangeSet::unknown(&origin, None, "Before snapshot not found.".into());
     };
+    // The manifest is only a pointer: the snapshots themselves must say they
+    // are this guard's before/after pair, as `guard::last_session` requires.
+    if !crate::guard::is_guard_before(&before) {
+        return ChangeSet::unknown(
+            &origin,
+            None,
+            "Guard record does not point at a guard before snapshot; not trusted.".into(),
+        );
+    }
     let recovery = Some(before.id.clone());
     let Some(after_id) = &record.after else {
-        if crate::guard::is_running(repo, id) {
+        if running {
             return ChangeSet::unknown(&origin, recovery, STILL_RUNNING.into());
         }
         return ChangeSet::unknown(
@@ -117,17 +172,28 @@ fn for_guard(repo: &Repo, id: &str, snapshots: &[Snapshot]) -> ChangeSet {
             ),
         );
     };
-    let Some(after) = find(after_id) else {
+    let Some(after) = find_snapshot(repo, snapshots, &mut fresh, after_id) else {
         return ChangeSet::unknown(&origin, recovery, "After snapshot not found.".into());
     };
+    if !crate::guard::is_guard_pair(&before, &after) {
+        return ChangeSet::unknown(
+            &origin,
+            recovery,
+            "Guard record does not match its snapshots (the after snapshot does not name this \
+             before snapshot); not trusted."
+                .into(),
+        );
+    }
     known(repo, origin, &before.tree, &after.tree, recovery)
 }
 
 fn for_race(repo: &Repo, target: &str) -> ChangeSet {
     let origin = format!("race {target}");
-    let parsed = target
-        .split_once('/')
-        .and_then(|(id, n)| Some((id, n.parse::<usize>().ok()?)));
+    // Canonical numbers only: `01` would name the same attempt as `1`.
+    let parsed = target.split_once('/').and_then(|(id, raw)| {
+        let n = raw.parse::<usize>().ok()?;
+        (n.to_string() == raw).then_some((id, n))
+    });
     let Some((id, n)) = parsed else {
         return ChangeSet::unknown(&origin, None, "Invalid race attempt label.".into());
     };
@@ -151,8 +217,38 @@ fn known(repo: &Repo, origin: String, from: &str, to: &str, before: Option<Strin
     }
 }
 
+/// All-zero object ID: the side of an added or deleted file that has no blob.
+fn is_zero(oid: &str) -> bool {
+    oid.bytes().all(|b| b == b'0')
+}
+
+/// Path for a patch header line: every control character (newline and tab
+/// included) is escaped so a name can never start a fake patch line.
+fn header_path(path: &str) -> String {
+    path.chars()
+        .map(|c| {
+            if c.is_control() {
+                c.escape_unicode().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
+/// Git's binary test: a NUL byte in the first 8000 bytes.
+fn looks_binary(bytes: &[u8]) -> bool {
+    bytes[..bytes.len().min(8000)].contains(&0)
+}
+
 /// Sanitized patch for one changed file. Large blobs and submodules are
 /// described instead of diffed.
+///
+/// The two blob IDs are diffed directly, never a path: a pathspec would also
+/// match a directory with the same name (file -> directory changes) and so
+/// pull a whole subtree past the size cap. Git cannot diff against the
+/// all-zero side of an added or deleted file, so that patch is built here
+/// from the one blob.
 pub fn file_patch(repo: &Repo, set: &ChangeSet, change: &Change) -> Result<String> {
     let (Some(from), Some(to)) = (&set.from, &set.to) else {
         return Err(Error::Operational(
@@ -162,8 +258,9 @@ pub fn file_patch(repo: &Repo, set: &ChangeSet, change: &Change) -> Result<Strin
     if change.old_mode == "160000" || change.new_mode == "160000" {
         return Ok("Submodule change: open the submodule to inspect it.".into());
     }
-    for oid in [&change.old_oid, &change.new_oid] {
-        if oid.bytes().all(|b| b == b'0') {
+    let (old, new) = (change.old_oid.as_str(), change.new_oid.as_str());
+    for oid in [old, new] {
+        if is_zero(oid) {
             continue;
         }
         let size = repo.git().object_size(oid)?;
@@ -176,8 +273,113 @@ pub fn file_patch(repo: &Repo, set: &ChangeSet, change: &Change) -> Result<Strin
             ));
         }
     }
-    let raw = repo.git().diff_patch_path(from, to, &change.path)?;
-    Ok(sanitize_diagnostic(&raw, MAX_PATCH_BYTES))
+    let path = header_path(&change.path);
+    let old_name = if is_zero(old) {
+        "/dev/null".to_owned()
+    } else {
+        format!("a/{path}")
+    };
+    let new_name = if is_zero(new) {
+        "/dev/null".to_owned()
+    } else {
+        format!("b/{path}")
+    };
+    let mut out = format!("diff --git a/{path} b/{path}\n");
+    if is_zero(old) {
+        out.push_str(&format!("new file mode {}\n", change.new_mode));
+    } else if is_zero(new) {
+        out.push_str(&format!("deleted file mode {}\n", change.old_mode));
+    } else if change.old_mode != change.new_mode {
+        out.push_str(&format!(
+            "old mode {}\nnew mode {}\n",
+            change.old_mode, change.new_mode
+        ));
+    }
+    let binary = format!("Binary files {old_name} and {new_name} differ\n");
+    let hunks = if is_zero(old) || is_zero(new) {
+        let added = is_zero(old);
+        let bytes = repo.git().blob_bytes(if added { new } else { old })?;
+        if looks_binary(&bytes) {
+            out.push_str(&binary);
+            None
+        } else {
+            one_sided_hunk(&String::from_utf8_lossy(&bytes), added)
+        }
+    } else if old == new {
+        // Mode-only change: the header above is the whole patch.
+        None
+    } else {
+        let raw = repo.git().diff_blobs(old, new)?;
+        let raw = String::from_utf8_lossy(&raw);
+        // Git names blobs by ID in its own header; keep only from the
+        // first hunk (or binary notice) on, under the path header above.
+        let start = raw
+            .split_inclusive('\n')
+            .scan(0, |offset, line| {
+                let at = *offset;
+                *offset += line.len();
+                Some((at, line))
+            })
+            .find(|(_, line)| line.starts_with("@@") || line.starts_with("Binary files "));
+        match start {
+            Some((_, line)) if line.starts_with("Binary files ") => {
+                out.push_str(&binary);
+                None
+            }
+            Some((at, _)) => Some(raw[at..].to_owned()),
+            None => {
+                return Err(Error::Operational(
+                    "Git returned no patch for a reported change".into(),
+                ));
+            }
+        }
+    };
+    if let Some(hunks) = hunks {
+        out.push_str(&format!("--- {old_name}\n+++ {new_name}\n"));
+        out.push_str(&hunks);
+    }
+    Ok(clean_patch(&out))
+}
+
+/// The single hunk of an added (`+`) or deleted (`-`) file; `None` for an
+/// empty file, which Git also shows as a header only.
+fn one_sided_hunk(text: &str, added: bool) -> Option<String> {
+    if text.is_empty() {
+        return None;
+    }
+    let (body, no_eol) = match text.strip_suffix('\n') {
+        Some(body) => (body, false),
+        None => (text, true),
+    };
+    let lines: Vec<&str> = body.split('\n').collect();
+    let range = match lines.len() {
+        1 => "1".to_owned(),
+        n => format!("1,{n}"),
+    };
+    let (mut out, sign) = if added {
+        (format!("@@ -0,0 +{range} @@\n"), '+')
+    } else {
+        (format!("@@ -{range} +0,0 @@\n"), '-')
+    };
+    for line in lines {
+        out.push(sign);
+        out.push_str(line);
+        out.push('\n');
+    }
+    if no_eol {
+        out.push_str("\\ No newline at end of file\n");
+    }
+    Some(out)
+}
+
+/// Drops the CR of CRLF line ends (otherwise shown escaped on every line),
+/// then escapes the remaining control characters and caps the size.
+fn clean_patch(text: &str) -> String {
+    let lines: Vec<&str> = text
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    sanitize_diagnostic(&lines.join("\n"), MAX_PATCH_BYTES)
 }
 
 /// One patch line coloured like `git diff --color` would, for terminals.
@@ -441,5 +643,210 @@ mod tests {
         );
         let big = file_patch(&repo, &set, pick("big.txt")).unwrap();
         assert!(big.starts_with("File too large"), "{big}");
+    }
+
+    fn set_between(repo: &Repo, a: &Snapshot, b: &Snapshot) -> ChangeSet {
+        known(repo, "test".into(), &a.tree, &b.tree, None)
+    }
+
+    #[test]
+    fn swapped_or_foreign_manifests_are_unknown_with_a_note() {
+        let t = TempRepo::new();
+        t.write("base.txt", "x");
+        t.commit_all("base");
+        let repo = Repo::open(t.path()).unwrap();
+        let id = guarded(&t, &repo, "one.txt");
+        let record = crate::guard::guard_record(&repo, &id).unwrap();
+        let manifest = repo.saw_dir().join("guards").join(&id).join("guard.json");
+        let write = |before: &str, after: Option<&str>| {
+            let json = serde_json::json!({"guard_id": id, "before": before, "after": after});
+            std::fs::write(&manifest, json.to_string()).unwrap();
+        };
+        let after = record.after.clone().unwrap();
+        let session = hook_session(&[Some(&id)]);
+
+        write(&after, Some(&record.before));
+        let snaps = crate::snapshot::list(&repo).unwrap();
+        let swapped = &for_session(&repo, &session, &snaps)[0];
+        assert!(swapped.changes.is_none() && swapped.before.is_none());
+        assert!(swapped.note.as_deref().unwrap().contains("not trusted"));
+
+        // A real before snapshot, but an after from another guard.
+        t.write("base.txt", "y");
+        let other = guarded(&t, &repo, "two.txt");
+        let other_after = crate::guard::guard_record(&repo, &other).unwrap().after;
+        write(&record.before, other_after.as_deref());
+        let snaps = crate::snapshot::list(&repo).unwrap();
+        let foreign = &for_session(&repo, &session, &snaps)[0];
+        assert!(foreign.changes.is_none());
+        assert!(foreign.note.as_deref().unwrap().contains("not trusted"));
+
+        // An unfinished record must still point at a guard before snapshot.
+        t.write("base.txt", "z");
+        let manual = crate::snapshot::create(&repo, None).unwrap().snapshot;
+        write(&manual.id, None);
+        let snaps = crate::snapshot::list(&repo).unwrap();
+        let open = &for_session(&repo, &session, &snaps)[0];
+        assert!(open.before.is_none(), "no undo hint for a manual snapshot");
+        assert!(open.note.as_deref().unwrap().contains("not trusted"));
+
+        // The snapshot list may predate the guard: the record still resolves.
+        write(&record.before, Some(&after));
+        let ok = &for_session(&repo, &session, &[])[0];
+        assert!(ok.changes.is_some(), "{ok:?}");
+    }
+
+    #[test]
+    fn file_to_directory_patch_excludes_the_subtree() {
+        let t = TempRepo::new();
+        t.write("base.txt", "x");
+        t.commit_all("base");
+        let repo = Repo::open(t.path()).unwrap();
+        t.write("foo", "file\n");
+        let a = crate::snapshot::create(&repo, None).unwrap().snapshot;
+        std::fs::remove_file(t.file("foo")).unwrap();
+        t.write("foo/inner.txt", "SUBTREE\n");
+        let b = crate::snapshot::create(&repo, None).unwrap().snapshot;
+        let set = set_between(&repo, &a, &b);
+        let changes = set.changes.clone().unwrap();
+        let foo = changes.iter().find(|c| c.path == "foo").unwrap();
+        let patch = file_patch(&repo, &set, foo).unwrap();
+        assert!(
+            patch.contains("deleted file mode") && patch.contains("-file"),
+            "{patch}"
+        );
+        assert!(
+            !patch.contains("SUBTREE") && !patch.contains("inner"),
+            "{patch}"
+        );
+        let inner = changes.iter().find(|c| c.path == "foo/inner.txt").unwrap();
+        let patch = file_patch(&repo, &set, inner).unwrap();
+        assert!(
+            patch.starts_with("diff --git a/foo/inner.txt b/foo/inner.txt\n"),
+            "{patch}"
+        );
+        assert!(patch.contains("+++ b/foo/inner.txt\n@@ -0,0 +1 @@\n+SUBTREE"));
+    }
+
+    #[test]
+    fn crlf_and_non_utf8_content_patch_cleanly() {
+        let t = TempRepo::new();
+        t.write("crlf.txt", "one\r\ntwo\r\n");
+        t.write("latin.txt", b"caf\xe9\n".as_slice());
+        t.commit_all("base");
+        let repo = Repo::open(t.path()).unwrap();
+        let a = crate::snapshot::create(&repo, None).unwrap().snapshot;
+        t.write("crlf.txt", "one\r\nTWO\r\n");
+        t.write("latin.txt", b"na\xefve\n".as_slice());
+        t.write("new.bin", b"\xff\xfe raw".as_slice());
+        t.write("empty.txt", "");
+        let b = crate::snapshot::create(&repo, None).unwrap().snapshot;
+        let set = set_between(&repo, &a, &b);
+        let changes = set.changes.clone().unwrap();
+        let patch = |p: &str| {
+            let c = changes.iter().find(|c| c.path == p).unwrap();
+            file_patch(&repo, &set, c).unwrap()
+        };
+        let crlf = patch("crlf.txt");
+        assert!(crlf.contains("-two\n+TWO\n"), "{crlf}");
+        assert!(!crlf.contains("\\u{d}"), "{crlf}");
+        assert!(
+            crlf.starts_with("diff --git a/crlf.txt b/crlf.txt\n"),
+            "{crlf}"
+        );
+        assert!(
+            crlf.contains("--- a/crlf.txt\n+++ b/crlf.txt\n@@"),
+            "{crlf}"
+        );
+
+        let latin = patch("latin.txt");
+        assert!(
+            latin.contains("-caf\u{fffd}") && latin.contains("+na\u{fffd}ve"),
+            "{latin}"
+        );
+        let raw = patch("new.bin");
+        assert!(
+            raw.contains("+\u{fffd}\u{fffd} raw\n\\ No newline at end of file"),
+            "{raw}"
+        );
+        let empty = patch("empty.txt");
+        assert!(
+            empty.contains("new file mode") && !empty.contains("@@"),
+            "{empty}"
+        );
+    }
+
+    #[test]
+    fn binary_blobs_are_described() {
+        let t = TempRepo::new();
+        t.write("bin", b"\0one".as_slice());
+        t.commit_all("base");
+        let repo = Repo::open(t.path()).unwrap();
+        let a = crate::snapshot::create(&repo, None).unwrap().snapshot;
+        t.write("bin", b"\0two".as_slice());
+        t.write("added.bin", b"\0new".as_slice());
+        let b = crate::snapshot::create(&repo, None).unwrap().snapshot;
+        let set = set_between(&repo, &a, &b);
+        for change in set.changes.as_ref().unwrap() {
+            let patch = file_patch(&repo, &set, change).unwrap();
+            assert!(patch.contains("Binary files"), "{patch}");
+            assert!(
+                !patch.contains(&change.new_oid),
+                "blob IDs are not paths: {patch}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_canonical_race_labels_are_rejected() {
+        let t = TempRepo::new();
+        t.write("base.txt", "x");
+        t.commit_all("base");
+        let repo = Repo::open(t.path()).unwrap();
+        crate::race::execute(
+            &repo,
+            &["mock:pass".into(), "mock:pass".into()],
+            "p",
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let id = crate::race::list(&repo).unwrap()[0].id.clone();
+        let race = |n: &str| Session {
+            source: Source::Race,
+            label: format!("race {id}/{n}"),
+            ..hook_session(&[])
+        };
+        assert!(for_session(&repo, &race("1"), &[])[0].changes.is_some());
+        for bad in ["01", "+1", " 1", "1/1"] {
+            let set = &for_session(&repo, &race(bad), &[])[0];
+            assert!(
+                set.note.as_deref() == Some("Invalid race attempt label."),
+                "{bad}: {set:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_shared_guard_is_computed_once_per_cache() {
+        let t = TempRepo::new();
+        t.write("base.txt", "x");
+        t.commit_all("base");
+        let repo = Repo::open(t.path()).unwrap();
+        let id = guarded(&t, &repo, "one.txt");
+        let snaps = crate::snapshot::list(&repo).unwrap();
+        let mut cache = HashMap::new();
+        let first = for_session_cached(&repo, &hook_session(&[Some(&id)]), &snaps, &mut cache);
+        let guard = Session {
+            source: Source::Guard,
+            label: format!("guard {id}"),
+            ..hook_session(&[])
+        };
+        let second = for_session_cached(&repo, &guard, &snaps, &mut cache);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(first, second);
+        assert!(first[0].changes.is_some());
     }
 }

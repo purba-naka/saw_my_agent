@@ -394,7 +394,8 @@ fn parse_with(
                                     block["id"].as_str().unwrap_or(""),
                                     block["name"].as_str().unwrap_or("unknown"),
                                     &block["input"],
-                                    v["parent_tool_use_id"].as_str().filter(|_| !top_level),
+                                    !top_level,
+                                    v["parent_tool_use_id"].as_str(),
                                 ),
                                 Some("tool_result") => rec.tool_result(
                                     block["tool_use_id"].as_str().unwrap_or(""),
@@ -581,6 +582,38 @@ mod tests {
         ] {
             assert!(!text.contains("npm test") && !text.contains("SECRET-OUTPUT"));
         }
+    }
+
+    /// V03-11: a non-null parent that is not a usable ID still marks the call
+    /// as a subagent call; only the link is lost.
+    #[test]
+    fn subagent_flag_follows_a_non_null_parent_even_without_a_usable_id() {
+        let stream = concat!(
+            r#"{"type":"assistant","parent_tool_use_id":7,"message":{"content":[{"type":"tool_use","id":"t1","name":"Read","input":{}}]}}"#,
+            "\n",
+            r#"{"type":"assistant","parent_tool_use_id":"bad id!","message":{"content":[{"type":"tool_use","id":"t2","name":"Read","input":{}}]}}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t3","name":"Read","input":{}}]}}"#,
+            "\n",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("activity.jsonl");
+        let mut rec = Recorder::new(activity::Writer::create_new(&path).unwrap());
+        parse_with(stream.as_bytes(), Vec::new(), Some(&mut rec)).unwrap();
+        rec.finish();
+        let (entries, _) = activity::load(&path).unwrap();
+        let got: Vec<_> = entries
+            .iter()
+            .map(|e| (e.call_id.as_deref(), e.subagent, e.parent_call.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (Some("t1"), true, None),
+                (Some("t2"), true, None),
+                (Some("t3"), false, None)
+            ]
+        );
     }
 
     #[test]

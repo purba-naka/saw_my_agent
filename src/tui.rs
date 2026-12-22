@@ -7,6 +7,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Stdout};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -78,6 +79,9 @@ impl Row {
     }
 }
 
+/// Trees before and after, and the file path.
+type PatchKey = (String, String, String);
+
 pub struct App {
     sessions: Vec<Session>,
     open_sessions: HashSet<usize>,
@@ -96,8 +100,10 @@ pub struct App {
     open_files: HashSet<(String, usize, usize)>,
     /// Git results are computed on demand from `draw` (which takes `&self`)
     /// and cached: finished snapshots never change.
-    change_cache: RefCell<HashMap<String, Vec<ChangeSet>>>,
-    patch_cache: RefCell<HashMap<(String, String, String), String>>,
+    change_cache: RefCell<HashMap<String, Rc<Vec<ChangeSet>>>>,
+    patch_cache: RefCell<HashMap<PatchKey, Rc<str>>>,
+    /// Failed patches, cleared on every refresh tick.
+    patch_errors: RefCell<HashMap<PatchKey, Rc<str>>>,
     snapshots: RefCell<Option<Vec<Snapshot>>>,
     repo: Option<Repo>,
     // Set by `draw` (which takes &self): pane width for wrapping and scroll offset.
@@ -212,10 +218,14 @@ fn duration(e: &Entry) -> Option<u64> {
     (now.as_millis() as u64).checked_sub(e.ts_ms)
 }
 
+/// Parent of each child, and children of each parent in `vis` order.
+type Links = (HashMap<usize, usize>, HashMap<usize, Vec<usize>>);
+
 /// Which visible call launched each visible subagent call: hook records link
 /// through the Agent call's `launched_agent`, race streams through
-/// `parent_call`. Unlinked calls are absent and stay flat.
-fn link_children(entries: &[Entry], vis: &[usize]) -> HashMap<usize, usize> {
+/// `parent_call`. Unlinked calls are absent and stay flat. Built in one pass
+/// so drawing the tree is linear in the number of calls.
+fn link_children(entries: &[Entry], vis: &[usize]) -> Links {
     let mut by_agent = HashMap::new();
     let mut by_call = HashMap::new();
     for &i in vis {
@@ -230,6 +240,7 @@ fn link_children(entries: &[Entry], vis: &[usize]) -> HashMap<usize, usize> {
         }
     }
     let mut parents = HashMap::new();
+    let mut children: HashMap<usize, Vec<usize>> = HashMap::new();
     for &i in vis {
         let e = &entries[i];
         let parent = e
@@ -239,9 +250,10 @@ fn link_children(entries: &[Entry], vis: &[usize]) -> HashMap<usize, usize> {
             .or_else(|| e.parent_call.as_deref().and_then(|c| by_call.get(c)));
         if let Some(&p) = parent.filter(|&&p| p != i) {
             parents.insert(i, p);
+            children.entry(p).or_default().push(i);
         }
     }
-    parents
+    (parents, children)
 }
 
 fn columns(
@@ -439,6 +451,7 @@ impl App {
             open_files: HashSet::new(),
             change_cache: RefCell::default(),
             patch_cache: RefCell::default(),
+            patch_errors: RefCell::default(),
             snapshots: RefCell::default(),
             repo: None,
             width: Cell::new(80),
@@ -551,11 +564,20 @@ impl App {
             if !self.filters_active() {
                 self.push_changes(si, width, &mut rows);
             }
-            let parents = link_children(&s.entries, &vis);
+            let (parents, children) = link_children(&s.entries, &vis);
+            let mut drawn = HashSet::new();
             for &ei in &vis {
                 if !parents.contains_key(&ei) {
                     let flat = if s.entries[ei].subagent { "↳ " } else { "" };
-                    self.push_entry(si, ei, flat, &vis, &parents, &mut rows);
+                    self.push_entry(si, ei, flat, &children, &mut drawn, &mut rows);
+                }
+            }
+            // The tree never hides a call: members of an ID cycle (no root)
+            // and calls below the depth cap are drawn flat afterwards.
+            for &ei in &vis {
+                if !drawn.contains(&ei) {
+                    let flat = if s.entries[ei].subagent { "↳ " } else { "" };
+                    self.push_entry(si, ei, flat, &children, &mut drawn, &mut rows);
                 }
             }
         }
@@ -563,16 +585,20 @@ impl App {
     }
 
     /// One call, its detail lines, then the subagent calls it launched,
-    /// drawn as a tree under it.
+    /// drawn as a tree under it. `drawn` keeps each call to one row even
+    /// when links form a cycle.
     fn push_entry(
         &self,
         si: usize,
         ei: usize,
         prefix: &str,
-        vis: &[usize],
-        parents: &HashMap<usize, usize>,
+        children: &HashMap<usize, Vec<usize>>,
+        drawn: &mut HashSet<usize>,
         rows: &mut Vec<Row>,
     ) {
+        if !drawn.insert(ei) {
+            return;
+        }
         let width = self.width.get();
         let e = &self.sessions[si].entries[ei];
         let open = self.open_entries.contains(&(si, ei));
@@ -601,32 +627,42 @@ impl App {
         }
         // Children sit two columns deeper than their parent; the depth is
         // bounded by the prefix so malformed links cannot recurse forever.
+        // Calls below the cap are drawn flat by `rows`.
         let indent = prefix.replace(['├', '└', '↳'], " ");
         if indent.chars().count() > 16 {
             return;
         }
-        let children: Vec<usize> = vis
-            .iter()
+        // A child has exactly one parent, so only this call or the flat
+        // fallback can have drawn it already.
+        let mine: Vec<usize> = children
+            .get(&ei)
+            .into_iter()
+            .flatten()
             .copied()
-            .filter(|c| parents.get(c) == Some(&ei))
+            .filter(|c| !drawn.contains(c))
             .collect();
-        for (n, &child) in children.iter().enumerate() {
-            let branch = if n + 1 == children.len() {
-                "└ "
-            } else {
-                "├ "
-            };
-            self.push_entry(si, child, &format!("{indent}{branch}"), vis, parents, rows);
+        for (n, &child) in mine.iter().enumerate() {
+            let branch = if n + 1 == mine.len() { "└ " } else { "├ " };
+            self.push_entry(
+                si,
+                child,
+                &format!("{indent}{branch}"),
+                children,
+                drawn,
+                rows,
+            );
         }
     }
 
-    fn sets_for(&self, si: usize) -> Vec<ChangeSet> {
+    /// `Rc` so `rows()`, which runs on every key and frame, shares the
+    /// cached sets instead of deep-cloning them.
+    fn sets_for(&self, si: usize) -> Rc<Vec<ChangeSet>> {
         let s = &self.sessions[si];
         if let Some(sets) = self.change_cache.borrow().get(&s.label) {
-            return sets.clone();
+            return Rc::clone(sets);
         }
         let Some(repo) = &self.repo else {
-            return Vec::new();
+            return Rc::default();
         };
         let needs_snapshots = s.source == Source::Guard
             || (s.source == Source::Hook && !changes::guard_ids(s).is_empty());
@@ -635,29 +671,44 @@ impl App {
         }
         let sets = {
             let snapshots = self.snapshots.borrow();
-            changes::for_session(repo, s, snapshots.as_deref().unwrap_or_default())
+            Rc::new(changes::for_session(
+                repo,
+                s,
+                snapshots.as_deref().unwrap_or_default(),
+            ))
         };
         self.change_cache
             .borrow_mut()
-            .insert(s.label.clone(), sets.clone());
+            .insert(s.label.clone(), Rc::clone(&sets));
         sets
     }
 
-    fn patch_for(&self, set: &ChangeSet, change: &Change) -> String {
+    /// Only successful patches are cached for good. Errors are kept until
+    /// the next refresh tick, so a transient Git error is retried without
+    /// spawning Git on every frame.
+    fn patch_for(&self, set: &ChangeSet, change: &Change) -> Rc<str> {
         let key = (
             set.from.clone().unwrap_or_default(),
             set.to.clone().unwrap_or_default(),
             change.path.clone(),
         );
         if let Some(text) = self.patch_cache.borrow().get(&key) {
-            return text.clone();
+            return Rc::clone(text);
         }
-        let text = match &self.repo {
-            Some(repo) => changes::file_patch(repo, set, change)
-                .unwrap_or_else(|e| sanitize_diagnostic(&e.to_string(), 400)),
-            None => "Patch unavailable: no repository.".into(),
+        if let Some(text) = self.patch_errors.borrow().get(&key) {
+            return Rc::clone(text);
+        }
+        let Some(repo) = &self.repo else {
+            return "Patch unavailable: no repository.".into();
         };
-        self.patch_cache.borrow_mut().insert(key, text.clone());
+        let (text, cache) = match changes::file_patch(repo, set, change) {
+            Ok(text) => (Rc::<str>::from(text), &self.patch_cache),
+            Err(e) => (
+                sanitize_diagnostic(&e.to_string(), 400).into(),
+                &self.patch_errors,
+            ),
+        };
+        cache.borrow_mut().insert(key, Rc::clone(&text));
         text
     }
 
@@ -753,8 +804,8 @@ impl App {
                     continue;
                 }
                 let patch = self.patch_for(set, change);
-                let total = patch.lines().count();
-                for text in patch.lines().take(MAX_PATCH_ROWS) {
+                let mut lines = patch.lines();
+                for text in lines.by_ref().take(MAX_PATCH_ROWS) {
                     let style = match changes::patch_line_color(text) {
                         Some(crate::style::GREEN) => Style::default().fg(Color::Green),
                         Some(crate::style::RED) => Style::default().fg(Color::LightRed),
@@ -773,7 +824,8 @@ impl App {
                         ]),
                     ));
                 }
-                if total > MAX_PATCH_ROWS {
+                let rest = lines.count();
+                if rest > 0 {
                     rows.push(row(
                         RowKind::Patch,
                         k,
@@ -781,7 +833,7 @@ impl App {
                         Line::from(Span::styled(
                             format!(
                                 "      … {} more lines: saw-my-agent activity \"{}\" --text --changes --expand",
-                                total - MAX_PATCH_ROWS,
+                                rest,
                                 clean(label)
                             ),
                             Style::default().fg(Color::Yellow),
@@ -823,13 +875,18 @@ impl App {
             .unwrap_or_else(|| self.selected.min(rows.len().saturating_sub(1)));
     }
 
-    fn refilter(&mut self) {
-        match self.current() {
+    /// Applies a filter change and keeps the row that was selected before
+    /// it, if it is still visible.
+    fn refilter(&mut self, change: impl FnOnce(&mut App)) {
+        let before = self.current();
+        change(self);
+        match before {
             Some(r) => {
-                let kind = if r.kind == RowKind::Detail {
-                    RowKind::Entry
-                } else {
-                    r.kind
+                // Filters hide change rows, so those fall back to their session.
+                let kind = match r.kind {
+                    RowKind::Detail => RowKind::Entry,
+                    RowKind::Changes | RowKind::File | RowKind::Patch => RowKind::Session,
+                    other => other,
                 };
                 self.select_key(kind, r.session, r.entry);
             }
@@ -947,16 +1004,15 @@ impl App {
                 KeyCode::Enter => self.filtering = false,
                 KeyCode::Esc => {
                     self.filtering = false;
-                    self.filter.clear();
-                    self.refilter();
+                    self.refilter(|a| a.filter.clear());
                 }
                 KeyCode::Backspace => {
-                    self.filter.pop();
-                    self.refilter();
+                    self.refilter(|a| {
+                        a.filter.pop();
+                    });
                 }
                 KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    self.filter.push(c);
-                    self.refilter();
+                    self.refilter(|a| a.filter.push(c));
                 }
                 _ => {}
             }
@@ -976,12 +1032,13 @@ impl App {
                 self.selected = (self.selected + self.body.get().height.max(1) as usize).min(last)
             }
             KeyCode::Tab => {
-                (self.mcp_only, self.failed_only) = match (self.mcp_only, self.failed_only) {
-                    (false, false) => (true, false),
-                    (true, false) => (false, true),
-                    _ => (false, false),
-                };
-                self.refilter();
+                self.refilter(|a| {
+                    (a.mcp_only, a.failed_only) = match (a.mcp_only, a.failed_only) {
+                        (false, false) => (true, false),
+                        (true, false) => (false, true),
+                        _ => (false, false),
+                    };
+                });
             }
             KeyCode::Char('g') | KeyCode::Home => self.selected = 0,
             KeyCode::Char('G') | KeyCode::End => self.selected = last,
@@ -1004,12 +1061,10 @@ impl App {
             }
             KeyCode::Char('/') => self.filtering = true,
             KeyCode::Char('m') => {
-                self.mcp_only = !self.mcp_only;
-                self.refilter();
+                self.refilter(|a| a.mcp_only = !a.mcp_only);
             }
             KeyCode::Char('f') => {
-                self.failed_only = !self.failed_only;
-                self.refilter();
+                self.refilter(|a| a.failed_only = !a.failed_only);
             }
             _ => {}
         }
@@ -1050,22 +1105,42 @@ impl App {
     fn refresh(&mut self, next: Result<Vec<Session>>) {
         self.stale = next.is_err();
         let Ok(next) = next else { return };
+        self.patch_errors.borrow_mut().clear();
         // Before the equality check: a guard can finish while its hook
         // session stays unchanged.
-        self.forget_changing_sets(&next);
+        let dropped = self.forget_changing_sets(&next);
         if next == self.sessions {
             return;
         }
         let rows = self.rows();
         let selected = rows.get(self.selected);
+        let is_change =
+            |r: &Row| matches!(r.kind, RowKind::Changes | RowKind::File | RowKind::Patch);
         let change_anchor = selected
-            .filter(|r| matches!(r.kind, RowKind::Changes | RowKind::File | RowKind::Patch))
+            .filter(|r| is_change(r))
             .map(|r| (r.kind, self.label(r.session), r.set, r.file));
-        let detail_offset = rows[..self.selected.min(rows.len())]
+        // How far into a detail block or a patch the selection was, so it
+        // stays on the same line instead of jumping to the first one.
+        let before = &rows[..self.selected.min(rows.len())];
+        let detail_offset = before
             .iter()
             .rev()
             .take_while(|r| r.kind == RowKind::Detail)
             .count();
+        let patch_offset = selected
+            .filter(|r| r.kind == RowKind::Patch)
+            .map_or(0, |sel| {
+                before
+                    .iter()
+                    .rev()
+                    .take_while(|r| {
+                        r.kind == RowKind::Patch
+                            && r.session == sel.session
+                            && r.set == sel.set
+                            && r.file == sel.file
+                    })
+                    .count()
+            });
         let positions: std::collections::HashMap<_, _> = next
             .iter()
             .enumerate()
@@ -1074,7 +1149,7 @@ impl App {
         let remap = |i: usize| positions.get(&self.sessions[i].label).copied();
         let remap_entry = |i: usize, j: usize| {
             let new_i = remap(i)?;
-            let old = &self.sessions[i].entries[j];
+            let old = self.sessions[i].entries.get(j)?;
             let entries = &next[new_i].entries;
             let new_j = if let Some(id) = &old.call_id {
                 entries.iter().position(|e| {
@@ -1107,8 +1182,11 @@ impl App {
                 self.open_sessions.insert(i);
             }
         }
+        // Change rows carry `entry: 0` even in sessions without calls; they
+        // are found again through `change_anchor`, with the session as fallback.
         let anchor = selected.and_then(|r| {
             if r.kind != RowKind::Session
+                && !is_change(r)
                 && let Some((i, j)) = remap_entry(r.session, r.entry)
             {
                 return Some((r.kind, i, j));
@@ -1116,6 +1194,15 @@ impl App {
             Some((RowKind::Session, remap(r.session)?, 0))
         });
         self.sessions = next;
+        // `rows()` above ran on the old sessions and may have cached their
+        // sets again.
+        if !dropped.is_empty() {
+            let mut cache = self.change_cache.borrow_mut();
+            for label in &dropped {
+                cache.remove(label);
+            }
+            *self.snapshots.borrow_mut() = None;
+        }
         if let Some((kind, i, j)) = anchor {
             self.select_key(kind, i, j);
             if kind == RowKind::Detail {
@@ -1132,38 +1219,57 @@ impl App {
             self.clamp();
         }
         if let Some((kind, label, set, file)) = change_anchor {
-            let found = self.rows().iter().position(|x| {
+            let rows = self.rows();
+            let same = |x: &Row| {
                 x.kind == kind
                     && self.sessions[x.session].label == label
                     && x.set == set
                     && (kind == RowKind::Changes || x.file == file)
-            });
-            if let Some(i) = found {
-                self.selected = i;
+            };
+            if let Some(i) = rows.iter().position(same) {
+                let target = i + patch_offset;
+                self.selected = if rows.get(target).is_some_and(same) {
+                    target
+                } else {
+                    i
+                };
             }
         }
     }
 
     /// Drops cached change sets that may still change: a guard or race that
-    /// was unfinished, or a hook session that started a new guard.
-    fn forget_changing_sets(&self, next: &[Session]) {
+    /// was unfinished or unknown, or a hook session that started a new
+    /// guard. Returns the dropped labels. Only sets already in the cache (the
+    /// ones shown) are recomputed, so the cost per tick stays bounded.
+    fn forget_changing_sets(&self, next: &[Session]) -> Vec<String> {
         let still_open = |c: &ChangeSet| c.note.as_deref() == Some(changes::STILL_RUNNING);
+        // An unknown guard or race set can become known without its session
+        // changing (guard finishing, snapshot written after the record).
+        let may_resolve = |c: &ChangeSet| c.changes.is_none() && c.origin != "none";
+        let mut dropped = Vec::new();
         self.change_cache.borrow_mut().retain(|label, sets| {
-            let Some(new) = next.iter().find(|s| &s.label == label) else {
-                return false;
-            };
-            let old = self.sessions.iter().find(|s| &s.label == label);
-            let origins: Vec<String> = changes::guard_ids(new)
-                .into_iter()
-                .map(|id| format!("guard {id}"))
-                .collect();
-            let same_guards = new.source != Source::Hook
-                || origins.is_empty()
-                || sets.iter().map(|c| &c.origin).eq(origins.iter());
-            let unknown = sets.iter().any(|c| c.changes.is_none());
-            same_guards && !sets.iter().any(still_open) && !(unknown && old != Some(new))
+            let keep = next.iter().find(|s| &s.label == label).is_some_and(|new| {
+                let old = self.sessions.iter().find(|s| &s.label == label);
+                let origins: Vec<String> = changes::guard_ids(new)
+                    .into_iter()
+                    .map(|id| format!("guard {id}"))
+                    .collect();
+                let same_guards = new.source != Source::Hook
+                    || origins.is_empty()
+                    || sets.iter().map(|c| &c.origin).eq(origins.iter());
+                let unknown = sets.iter().any(|c| c.changes.is_none());
+                same_guards
+                    && !sets.iter().any(still_open)
+                    && !sets.iter().any(may_resolve)
+                    && !(unknown && old != Some(new))
+            });
+            if !keep {
+                dropped.push(label.clone());
+            }
+            keep
         });
         *self.snapshots.borrow_mut() = None;
+        dropped
     }
 
     fn header(&self) -> Line<'static> {
@@ -1758,7 +1864,7 @@ mod tests {
     fn with_changes(sets: Vec<ChangeSet>) -> App {
         let app = App::new(fixture());
         let label = app.sessions[0].label.clone();
-        app.change_cache.borrow_mut().insert(label, sets);
+        app.change_cache.borrow_mut().insert(label, Rc::new(sets));
         app.patch_cache.borrow_mut().insert(
             ("a".repeat(40), "b".repeat(40), "src/new.rs".into()),
             "diff --git a/src/new.rs b/src/new.rs\n@@ -0,0 +1 @@\n+hello\n".into(),
@@ -1860,7 +1966,7 @@ mod tests {
         running.note = Some(changes::STILL_RUNNING.into());
         app.change_cache
             .borrow_mut()
-            .insert(label.clone(), vec![running]);
+            .insert(label.clone(), Rc::new(vec![running]));
         app.refresh(Ok(app.sessions.clone()));
         assert!(
             !app.change_cache.borrow().contains_key(&label),
@@ -1940,5 +2046,194 @@ mod tests {
         let t = texts(&app);
         let grep = t.iter().find(|l| l.contains("Grep")).unwrap();
         assert!(grep.contains(" ? "));
+    }
+
+    fn guard_session(label: &str) -> Session {
+        Session {
+            ended_ms: None,
+            lifecycle: vec![],
+            source: Source::Guard,
+            label: label.into(),
+            started_ms: 1_700_000_200_000,
+            entries: vec![],
+            unreadable_lines: 0,
+        }
+    }
+
+    fn unknown_set(origin: &str, note: &str) -> ChangeSet {
+        ChangeSet {
+            origin: origin.into(),
+            from: None,
+            to: None,
+            before: None,
+            changes: None,
+            note: Some(note.into()),
+        }
+    }
+
+    /// V03-01: change rows of a session without calls carry `entry: 0`,
+    /// which used to index an empty entry list on refresh.
+    #[test]
+    fn refresh_on_change_row_of_session_without_calls_does_not_panic() {
+        let mut sessions = fixture();
+        sessions.insert(0, guard_session("guard g1"));
+        let mut app = App::new(sessions.clone());
+        app.change_cache
+            .borrow_mut()
+            .insert("guard g1".into(), Rc::new(vec![known_set("guard g1")]));
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.current().unwrap().kind, RowKind::Changes);
+        let mut next = sessions;
+        next[1]
+            .entries
+            .push(entry("Write", json!({"file_path": "c.rs"}), Some(true)));
+        next.reverse();
+        app.refresh(Ok(next));
+        let r = app.current().unwrap();
+        assert_eq!(r.kind, RowKind::Changes);
+        assert_eq!(app.sessions[r.session].label, "guard g1");
+    }
+
+    /// V03-06: an unknown guard or race set is recomputed on every tick
+    /// while shown, even if its session did not change.
+    #[test]
+    fn unknown_guard_sets_are_recomputed_each_tick() {
+        let mut app = with_changes(vec![unknown_set("guard g1", "After snapshot not found.")]);
+        app.refresh(Ok(app.sessions.clone()));
+        assert!(!app.change_cache.borrow().contains_key("hook abc"));
+
+        let none = unknown_set("none", "Not recorded.");
+        app.change_cache
+            .borrow_mut()
+            .insert("hook abc".into(), Rc::new(vec![none]));
+        app.refresh(Ok(app.sessions.clone()));
+        assert!(
+            app.change_cache.borrow().contains_key("hook abc"),
+            "a session without a guard stays cached until it changes"
+        );
+    }
+
+    /// V03-06: `refresh` builds rows on the old sessions after forgetting
+    /// sets; that must not leave the old session's sets in the cache.
+    #[test]
+    fn refresh_does_not_recache_sets_of_the_old_session() {
+        let t = crate::race::common::TempRepo::new();
+        let mut app = App::new(fixture());
+        app.repo = Some(Repo::open(t.path()).unwrap());
+        assert_eq!(app.sets_for(0)[0].origin, "none");
+        let mut next = fixture();
+        next[0].entries[0].guard_id = Some("g1".into());
+        app.refresh(Ok(next));
+        assert_eq!(app.sets_for(0)[0].origin, "guard g1");
+    }
+
+    #[test]
+    fn only_successful_patches_are_cached() {
+        let t = crate::race::common::TempRepo::new();
+        let mut app = App::new(fixture());
+        app.repo = Some(Repo::open(t.path()).unwrap());
+        let mut unknown = known_set("guard g1");
+        unknown.from = None;
+        let file = change("a.rs", crate::diff::Status::Modified);
+        assert!(app.patch_for(&unknown, &file).contains("not known"));
+        assert!(app.patch_cache.borrow().is_empty());
+        assert_eq!(app.patch_errors.borrow().len(), 1);
+        app.refresh(Ok(app.sessions.clone()));
+        assert!(app.patch_errors.borrow().is_empty(), "retried after a tick");
+
+        let mut sub = file.clone();
+        sub.new_mode = "160000".into();
+        assert!(
+            app.patch_for(&known_set("guard g1"), &sub)
+                .contains("Submodule")
+        );
+        assert_eq!(app.patch_cache.borrow().len(), 1);
+    }
+
+    fn agent_call(id: usize, parent: Option<usize>) -> Entry {
+        Entry {
+            tool: "Agent".into(),
+            call_id: Some(format!("c{id}")),
+            launched_agent: Some(format!("a{id}")),
+            agent_id: parent.map(|p| format!("a{p}")),
+            subagent: parent.is_some(),
+            ok: Some(true),
+            ts_ms: 1_700_000_000_000,
+            input: json!({}),
+            ..Entry::default()
+        }
+    }
+
+    fn drawn_calls(app: &App) -> Vec<usize> {
+        app.rows()
+            .iter()
+            .filter(|r| r.kind == RowKind::Entry && r.session == 0)
+            .map(|r| r.entry)
+            .collect()
+    }
+
+    /// V03-10: an ID cycle has no root, and calls below the depth cap had
+    /// no row; both are now drawn flat after the tree.
+    #[test]
+    fn tree_never_hides_cycles_or_deep_chains() {
+        let mut sessions = fixture();
+        sessions[0].entries = vec![agent_call(0, Some(1)), agent_call(1, Some(0))];
+        let app = App::new(sessions.clone());
+        assert_eq!(drawn_calls(&app), [0, 1]);
+        let t = texts(&app);
+        assert!(
+            t[1].contains("↳ Agent") && t[2].contains("└ Agent"),
+            "{t:?}"
+        );
+
+        sessions[0].entries = (0..12).map(|k| agent_call(k, k.checked_sub(1))).collect();
+        let app = App::new(sessions);
+        assert_eq!(drawn_calls(&app), (0..12).collect::<Vec<_>>());
+        let t = texts(&app);
+        assert!(t[11].contains("↳ Agent"), "first call below the cap: {t:?}");
+    }
+
+    #[test]
+    fn link_children_lists_children_in_order() {
+        let entries = vec![
+            agent_call(0, None),
+            agent_call(1, Some(0)),
+            agent_call(2, None),
+            agent_call(3, Some(0)),
+        ];
+        let (parents, children) = link_children(&entries, &[0, 1, 2, 3]);
+        assert_eq!(parents.get(&3), Some(&0));
+        assert_eq!(children.get(&0), Some(&vec![1, 3]));
+        assert!(!children.contains_key(&2));
+    }
+
+    #[test]
+    fn refresh_keeps_the_selected_patch_line() {
+        let mut app = with_changes(vec![known_set("guard g1")]);
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Enter));
+        for _ in 0..3 {
+            app.handle_key(key(KeyCode::Down));
+        }
+        assert!(app.current().unwrap().text().contains("+hello"));
+        let mut next = fixture();
+        next.reverse();
+        app.refresh(Ok(next));
+        let r = app.current().unwrap();
+        assert_eq!(r.kind, RowKind::Patch);
+        assert!(r.text().contains("+hello"), "{:?}", r.text());
+    }
+
+    #[test]
+    fn filter_on_a_change_row_selects_its_session() {
+        let mut app = with_changes(vec![known_set("guard g1")]);
+        app.handle_key(key(KeyCode::Down));
+        assert_eq!(app.current().unwrap().kind, RowKind::Changes);
+        app.handle_key(key(KeyCode::Char('m')));
+        let r = app.current().unwrap();
+        assert_eq!((r.kind, r.session), (RowKind::Session, 0));
     }
 }

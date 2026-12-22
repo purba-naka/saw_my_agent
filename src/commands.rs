@@ -522,13 +522,12 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 && !*text
                 && style::on(Stream::Out)
                 && std::io::IsTerminal::is_terminal(&std::io::stdin());
-            // Change sets cost Git calls, so they are only computed on request.
-            let change_sets = if *changes && !interactive {
-                let snapshots = snapshot::list(&repo)?;
-                sessions
-                    .iter()
-                    .map(|s| crate::changes::for_session(&repo, s, &snapshots))
-                    .collect()
+            // Change sets cost Git calls, so they are only computed on
+            // request, one session at a time. The cache diffs a guard shared
+            // by several (resumed) sessions once.
+            let mut change_cache = std::collections::HashMap::new();
+            let snapshots = if *changes && !interactive {
+                snapshot::list(&repo)?
             } else {
                 Vec::new()
             };
@@ -537,13 +536,18 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 struct WithChanges<'a> {
                     #[serde(flatten)]
                     session: &'a crate::activity::Session,
-                    changes: &'a [crate::changes::ChangeSet],
+                    changes: Vec<crate::changes::ChangeSet>,
                 }
-                let out: Vec<WithChanges> = sessions
-                    .iter()
-                    .zip(&change_sets)
-                    .map(|(session, changes)| WithChanges { session, changes })
-                    .collect();
+                let mut out: Vec<WithChanges> = Vec::with_capacity(sessions.len());
+                for session in &sessions {
+                    let changes = crate::changes::for_session_cached(
+                        &repo,
+                        session,
+                        &snapshots,
+                        &mut change_cache,
+                    );
+                    out.push(WithChanges { session, changes });
+                }
                 print_json(&out, cli.json_envelope)?;
             } else if cli.json {
                 print_json(&sessions, cli.json_envelope)?;
@@ -555,7 +559,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 );
             } else if *changes {
                 let colour = style::on(Stream::Out);
-                for (session, sets) in sessions.iter().zip(&change_sets) {
+                for session in &sessions {
                     print!(
                         "{}",
                         crate::activity::render_text(
@@ -564,9 +568,15 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                             colour
                         )
                     );
+                    let sets = crate::changes::for_session_cached(
+                        &repo,
+                        session,
+                        &snapshots,
+                        &mut change_cache,
+                    );
                     print!(
                         "{}",
-                        crate::changes::render_text(&repo, sets, *expand, colour)
+                        crate::changes::render_text(&repo, &sets, *expand, colour)
                     );
                 }
             } else {

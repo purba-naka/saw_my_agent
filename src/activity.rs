@@ -5,7 +5,7 @@
 //! It is local only (under `.git/saw`), size-capped, and tool *outputs* and
 //! conversation text are never stored.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -268,9 +268,17 @@ impl Recorder {
         Some(recorder)
     }
 
-    /// `parent` is the stream's `parent_tool_use_id`: `Some` for subagent calls.
-    pub fn tool_use(&mut self, id: &str, name: &str, input: &Value, parent: Option<&str>) {
-        let subagent = parent.is_some();
+    /// `subagent` is whether the stream's `parent_tool_use_id` was non-null;
+    /// `parent` is that ID when it is a string. They are separate because an
+    /// unusable ID must not turn a subagent call into a main-agent one.
+    pub fn tool_use(
+        &mut self,
+        id: &str,
+        name: &str,
+        input: &Value,
+        subagent: bool,
+        parent: Option<&str>,
+    ) {
         if self.pending.len() >= MAX_PENDING || id.is_empty() {
             self.writer.dropped += 1;
             return;
@@ -358,6 +366,11 @@ fn identifier(id: &str) -> Option<String> {
     .then(|| id.to_owned())
 }
 
+/// Drops a value read back from a log when it fails the rule it was written with.
+fn revalidate(value: &mut Option<String>, rule: fn(&str) -> Option<String>) {
+    *value = value.as_deref().and_then(rule);
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Lifecycle {
     v: u32,
@@ -367,6 +380,12 @@ pub struct Lifecycle {
     pub agent_id: Option<String>,
     pub agent_type: Option<String>,
     pub guard_id: Option<String>,
+    /// SubagentStop only: the payload's own `agent_type` was missing or
+    /// empty. Stored because `agent_type` above keeps only valid names, so
+    /// `None` there cannot tell "no type" from "rejected type". Absent in
+    /// logs written before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    untyped: Option<bool>,
 }
 
 pub fn record_hook(payload: &[u8], start: &Path) -> Result<()> {
@@ -460,6 +479,11 @@ pub fn record_scoped_hook(payload: &[u8], start: &Path, global: bool) -> Result<
         agent_id: v["agent_id"].as_str().and_then(identifier),
         agent_type: v["agent_type"].as_str().and_then(agent_name),
         guard_id: crate::guard::current_guard_id(&repo),
+        untyped: (event == "SubagentStop").then(|| match &v["agent_type"] {
+            Value::Null => true,
+            Value::String(s) => s.is_empty(),
+            _ => false,
+        }),
     };
     if is_tool {
         let failed = event == "PostToolUseFailure";
@@ -604,10 +628,13 @@ fn read_log(path: &Path, session: Option<&str>, limit: u64) -> Result<Log> {
                     continue;
                 }
                 if !matches!(event, "PreToolUse" | "PostToolUse" | "PostToolUseFailure") {
-                    let Ok(mark) = serde_json::from_value::<Lifecycle>(value) else {
+                    let Ok(mut mark) = serde_json::from_value::<Lifecycle>(value) else {
                         log.bad += 1;
                         continue;
                     };
+                    revalidate(&mut mark.agent_id, identifier);
+                    revalidate(&mut mark.agent_type, agent_name);
+                    revalidate(&mut mark.guard_id, identifier);
                     if mark.event == "SessionEnd" {
                         log.ended = Some(mark.ts_ms);
                         for item in &mut log.entries {
@@ -625,8 +652,11 @@ fn read_log(path: &Path, session: Option<&str>, limit: u64) -> Result<Log> {
                     let repeated = match (mark.event.as_str(), &mark.agent_id) {
                         ("SubagentStart", Some(id)) => !started.insert(id.clone()),
                         ("SubagentStop", Some(id)) => {
-                            let internal = !started.contains(id) && mark.agent_type.is_none();
-                            !stopped.insert(id.clone()) || internal
+                            // Older logs lack `untyped`; there a missing type is
+                            // the best evidence available.
+                            let untyped = mark.untyped.unwrap_or(mark.agent_type.is_none());
+                            let internal = untyped && !started.contains(id);
+                            internal || stopped.contains(id)
                         }
                         ("SubagentStop", None) => {
                             started.iter().all(|id| stopped.contains(id))
@@ -636,6 +666,9 @@ fn read_log(path: &Path, session: Option<&str>, limit: u64) -> Result<Log> {
                     };
                     if repeated {
                         continue;
+                    }
+                    if let ("SubagentStop", Some(id)) = (mark.event.as_str(), &mark.agent_id) {
+                        stopped.insert(id.clone());
                     }
                     log.lifecycle.push(mark);
                     continue;
@@ -651,6 +684,20 @@ fn read_log(path: &Path, session: Option<&str>, limit: u64) -> Result<Log> {
             log.bad += 1;
             continue;
         };
+        // The file may have been edited or written by another version: apply
+        // the same rules the writers use before anything is keyed or shown.
+        revalidate(&mut e.call_id, identifier);
+        revalidate(&mut e.agent_id, identifier);
+        revalidate(&mut e.guard_id, identifier);
+        revalidate(&mut e.launched_agent, identifier);
+        revalidate(&mut e.parent_call, identifier);
+        revalidate(&mut e.agent_type, agent_name);
+        if e.launch
+            .as_deref()
+            .is_some_and(|s| !matches!(s, "completed" | "async_launched"))
+        {
+            e.launch = None;
+        }
         if let Some(id) = &e.call_id {
             let key = (e.guard_id.clone(), e.agent_id.clone(), id.clone());
             if let Some(index) = calls.get(&key).copied() {
@@ -782,6 +829,7 @@ pub fn discover_matching(repo: &Repo, filter: Option<&str>) -> Result<Vec<Sessio
     }
     candidates.sort_by_key(|c| std::cmp::Reverse(c.0));
     let mut remaining = 64 * 1024 * 1024u64;
+    let mut loaded = HashSet::new();
     for (_, source, label, path, size) in candidates {
         let log = if size > remaining || size > READ_LIMIT {
             Log {
@@ -792,6 +840,11 @@ pub fn discover_matching(repo: &Repo, filter: Option<&str>) -> Result<Vec<Sessio
             remaining -= size;
             read_log(&path, label.strip_prefix("hook "), size)?
         };
+        // An empty result may be a file that grew past `size` while being
+        // read; leave it to the guard scan below.
+        if !log.entries.is_empty() || !log.lifecycle.is_empty() {
+            loaded.insert(path);
+        }
         let started_ms = log
             .entries
             .iter()
@@ -809,24 +862,78 @@ pub fn discover_matching(repo: &Repo, filter: Option<&str>) -> Result<Vec<Sessio
             unreadable_lines: log.bad,
         });
     }
-    out.extend(guard_sessions(repo, &out, filter.as_deref()));
+    let mut referenced: HashSet<String> = out.iter().flat_map(crate::changes::guard_ids).collect();
+    referenced.extend(unloaded_hook_guards(repo, &loaded));
+    out.extend(guard_sessions(repo, &referenced, filter.as_deref()));
     out.sort_by(|a, b| b.started_ms.cmp(&a.started_ms).then(a.label.cmp(&b.label)));
     Ok(out)
 }
 
-/// Guards that no listed hook session points to, e.g. `guard -- codex` or a
-/// Claude run without the hook. They carry no calls, only file changes.
-fn guard_sessions(repo: &Repo, listed: &[Session], filter: Option<&str>) -> Vec<Session> {
-    let seen: std::collections::HashSet<String> =
-        listed.iter().flat_map(crate::changes::guard_ids).collect();
+/// Guard IDs named by hook logs that were not loaded above (filtered out, over
+/// the read budget or the per-file limit), so their guards are not listed as
+/// guard-only runs. Each file is scanned up to the per-file read limit; a
+/// file that cannot be opened contributes nothing, and logs already moved
+/// away by retention are not seen at all.
+fn unloaded_hook_guards(repo: &Repo, loaded: &HashSet<PathBuf>) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    let Ok(files) = read_dir_sorted(&activity_dir(repo)) else {
+        return ids;
+    };
+    for e in files {
+        let path = e.path();
+        let name = e.file_name();
+        let is_log = name
+            .to_str()
+            .and_then(|n| n.strip_suffix(".jsonl"))
+            .is_some_and(valid_session);
+        if is_log && !loaded.contains(&path) && check_path(&path, false).is_ok() {
+            scan_guard_ids(&path, &mut ids);
+        }
+    }
+    ids
+}
+
+fn scan_guard_ids(path: &Path, ids: &mut HashSet<String>) {
+    use std::io::Read;
+    #[derive(Deserialize)]
+    struct GuardRef {
+        #[serde(default)]
+        guard_id: Option<String>,
+    }
+    // Cheap pre-filter; the parse below reads only the top-level key, so a
+    // `guard_id` inside a tool input does not count.
+    const KEY: &[u8] = b"\"guard_id\"";
+    let Ok(file) = fs::File::open(path) else {
+        return;
+    };
+    let mut data = Vec::new();
+    if file.take(READ_LIMIT).read_to_end(&mut data).is_err() {
+        return;
+    }
+    for line in data.split(|b| *b == b'\n') {
+        if !line.windows(KEY.len()).any(|w| w == KEY) {
+            continue;
+        }
+        if let Ok(GuardRef { guard_id: Some(id) }) = serde_json::from_slice(line)
+            && let Some(id) = identifier(&id)
+        {
+            ids.insert(id);
+        }
+    }
+}
+
+/// Guards that no hook log points to, e.g. `guard -- codex` or a Claude run
+/// without the hook. They carry no calls, only file changes. Manifests are
+/// not read here (this runs on every browser refresh); an unreadable one is
+/// explained by `changes::for_session` when the session is opened.
+fn guard_sessions(repo: &Repo, referenced: &HashSet<String>, filter: Option<&str>) -> Vec<Session> {
     crate::guard::guard_ids(repo)
         .into_iter()
-        .filter(|id| !seen.contains(id))
+        .filter(|id| !referenced.contains(id))
         .map(|id| format!("guard {id}"))
         .filter(|label| filter.is_none_or(|q| label.to_lowercase().contains(q)))
         .map(|label| {
             let id = &label["guard ".len()..];
-            let readable = crate::guard::guard_record(repo, id).is_some();
             Session {
                 source: Source::Guard,
                 // `g<nanoseconds>` is the guard's start time.
@@ -836,7 +943,7 @@ fn guard_sessions(repo: &Repo, listed: &[Session], filter: Option<&str>) -> Vec<
                 ended_ms: None,
                 lifecycle: Vec::new(),
                 entries: Vec::new(),
-                unreadable_lines: usize::from(!readable),
+                unreadable_lines: 0,
                 label,
             }
         })
@@ -1237,7 +1344,11 @@ pub fn render_text(sessions: &[Session], expand: bool, colour: bool) -> String {
         };
         out.push_str(&format!(
             "{}  {}  {} call(s)  {}{}{}\n",
-            paint(colour, style::BOLD, &s.label),
+            paint(
+                colour,
+                style::BOLD,
+                &crate::error::sanitize_diagnostic(&s.label, 400)
+            ),
             when,
             s.entries.len(),
             top.join(" "),
@@ -1267,9 +1378,11 @@ pub fn render_text(sessions: &[Session], expand: bool, colour: bool) -> String {
                 format!(" [{}]", crate::error::sanitize_diagnostic(k, 128))
             });
             let launched = e.launched_agent.as_deref().map_or(String::new(), |id| {
+                // By chars: a byte slice could split a multi-byte character.
+                let short: String = id.chars().take(8).collect();
                 format!(
                     "  \u{2192} subagent {}{}",
-                    &id[..id.len().min(8)],
+                    crate::error::sanitize_diagnostic(&short, 64),
                     if e.launch.as_deref() == Some("async_launched") {
                         " (background)"
                     } else {
@@ -1371,9 +1484,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.jsonl");
         let mut r = Recorder::new(Writer::create_new(&path).unwrap());
-        r.tool_use("t1", "Bash", &json!({"command": "npm test"}), None);
-        r.tool_use("t2", "Edit", &json!({"file_path": "a.js"}), Some("t9"));
-        r.tool_use("t3", "mcp__github__create_issue", &json!({}), None);
+        r.tool_use("t1", "Bash", &json!({"command": "npm test"}), false, None);
+        r.tool_use(
+            "t2",
+            "Edit",
+            &json!({"file_path": "a.js"}),
+            true,
+            Some("t9"),
+        );
+        r.tool_use("t3", "mcp__github__create_issue", &json!({}), false, None);
         r.tool_result("t1", false);
         r.tool_result("t2", true);
         r.tool_result("unknown-id", false);
@@ -1751,5 +1870,181 @@ mod tests {
             "control characters must be escaped"
         );
         assert!(render_text(&[s], false, true).contains("\u{1b}[1mhook abc"));
+    }
+
+    fn hook_line(extra: Value) -> String {
+        let mut v = json!({"v": 2, "session_id": "s", "ts_ms": 1});
+        v.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        v.to_string() + "\n"
+    }
+
+    /// V03-04: values read back from a log are re-validated, and the outline
+    /// never slices inside a character or prints raw controls.
+    #[test]
+    fn hostile_log_values_are_dropped_and_rendering_does_not_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let call = |extra: Value| {
+            let mut v = json!({"event": "PostToolUse", "tool": "Agent", "input": null, "state": "success", "ok": true});
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            hook_line(v)
+        };
+        let text = [
+            call(json!({"call_id": "c1", "launched_agent": "a\u{e9}\u{e9}\u{e9}\u{e9}", "launch": "weird"})),
+            call(json!({"call_id": "c2", "launched_agent": "x\u{1b}[2Jy", "parent_call": "p\u{1b}", "agent_id": "a\u{1b}", "agent_type": "t\u{1b}[31m", "guard_id": "g\u{1b}"})),
+            call(json!({"call_id": "c\u{1b}3", "launched_agent": "ok_agent", "launch": "async_launched"})),
+            hook_line(
+                json!({"event": "SubagentStart", "agent_id": "a\u{1b}", "agent_type": "k\u{1b}", "guard_id": "g\u{e9}"}),
+            ),
+        ]
+        .concat();
+        fs::write(&path, text).unwrap();
+        let log = read_log(&path, Some("s"), READ_LIMIT).unwrap();
+        assert_eq!(log.entries.len(), 3);
+        let (a, b, c) = (&log.entries[0], &log.entries[1], &log.entries[2]);
+        assert_eq!(
+            (a.launched_agent.as_deref(), a.launch.as_deref()),
+            (None, None)
+        );
+        assert_eq!(
+            (
+                &b.launched_agent,
+                &b.parent_call,
+                &b.agent_id,
+                &b.agent_type,
+                &b.guard_id
+            ),
+            (&None, &None, &None, &None, &None)
+        );
+        assert_eq!(c.call_id, None);
+        assert_eq!(c.launch.as_deref(), Some("async_launched"));
+        let mark = &log.lifecycle[0];
+        assert_eq!(
+            (&mark.agent_id, &mark.agent_type, &mark.guard_id),
+            (&None, &None, &None)
+        );
+
+        // Values that bypass `read_log` (e.g. built by another caller).
+        let mut e = entry("Agent", Value::Null);
+        e.launched_agent = Some("a\u{e9}\u{e9}\u{e9}\u{e9}".into());
+        let mut evil = entry("Agent", Value::Null);
+        evil.launched_agent = Some("\u{1b}[2J\u{1b}]0;x\u{7}".into());
+        evil.agent_type = Some("\u{1b}[31m".into());
+        let s = Session {
+            source: Source::Hook,
+            label: "hook \u{1b}[2J".into(),
+            started_ms: 1,
+            ended_ms: None,
+            lifecycle: vec![],
+            entries: vec![e, evil],
+            unreadable_lines: 0,
+        };
+        let out = render_text(&[s], true, false);
+        assert!(out.contains("subagent a\u{e9}\u{e9}\u{e9}\u{e9}"), "{out}");
+        assert!(!out.contains('\u{1b}') && !out.contains('\u{7}'), "{out:?}");
+    }
+
+    /// V03-05 and V03-09: a guard named by any hook log is not listed as a
+    /// guard-only run, whatever the filter; manifests are not read to list.
+    #[test]
+    fn guards_named_by_unloaded_hook_logs_stay_hidden() {
+        let t = crate::race::common::TempRepo::new();
+        t.write("base.txt", "x");
+        t.commit_all("base");
+        let repo = Repo::open(t.path()).unwrap();
+        let run = |file: &str| {
+            let cmd: Vec<String> = ["git", "config", &format!("--file={file}"), "a.b", "c"]
+                .map(String::from)
+                .to_vec();
+            crate::guard::run(&repo, t.path(), &cmd).unwrap().guard_id
+        };
+        let linked = run("one.txt");
+        let alone = run("two.txt");
+        let dir = activity_dir(&repo);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("s1.jsonl"),
+            hook_line(json!({"session_id": "s1", "event": "PostToolUse", "tool": "Read", "input": {"guard_id": alone}, "guard_id": linked})),
+        )
+        .unwrap();
+        let guards = |filter| -> Vec<String> {
+            discover_matching(&repo, filter)
+                .unwrap()
+                .into_iter()
+                .filter(|s| s.source == Source::Guard)
+                .map(|s| s.label)
+                .collect()
+        };
+        let expected = vec![format!("guard {alone}")];
+        assert_eq!(guards(None), expected);
+        assert_eq!(
+            guards(Some("guard")),
+            expected,
+            "a filtered-out hook log still claims its guard; a guard ID inside an input does not"
+        );
+        assert_eq!(guards(Some(&linked)), Vec::<String>::new());
+
+        fs::write(
+            repo.saw_dir()
+                .join("guards")
+                .join(&alone)
+                .join("guard.json"),
+            "{broken",
+        )
+        .unwrap();
+        let listed = discover_matching(&repo, Some("guard")).unwrap();
+        assert_eq!(
+            listed[0].unreadable_lines, 0,
+            "manifests are explained by changes::for_session"
+        );
+    }
+
+    /// V03-11: only a stop whose raw type was missing or empty, with no start,
+    /// is Claude Code's internal agent; a rejected type is still a subagent.
+    #[test]
+    fn rejected_agent_types_do_not_make_a_stop_internal() {
+        let t = crate::race::common::TempRepo::new();
+        let repo = Repo::open(t.path()).unwrap();
+        let send = |payload: Value| {
+            let mut v = json!({"session_id": "s"});
+            v.as_object_mut()
+                .unwrap()
+                .extend(payload.as_object().unwrap().clone());
+            record_hook(v.to_string().as_bytes(), t.path()).unwrap();
+        };
+        send(json!({"hook_event_name": "SessionStart"}));
+        send(json!({"hook_event_name": "SubagentStop", "agent_id": "empty", "agent_type": ""}));
+        send(json!({"hook_event_name": "SubagentStop", "agent_id": "missing"}));
+        send(
+            json!({"hook_event_name": "SubagentStop", "agent_id": "rejected", "agent_type": "two words"}),
+        );
+        let stops: Vec<_> = discover(&repo).unwrap()[0]
+            .lifecycle
+            .iter()
+            .filter(|m| m.event == "SubagentStop")
+            .map(|m| (m.agent_id.clone().unwrap(), m.agent_type.clone()))
+            .collect();
+        assert_eq!(stops, [("rejected".to_string(), None)]);
+
+        // A dropped internal stop must not hide a later real stop of that ID.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let text = [
+            json!({"event": "SubagentStop", "agent_id": "a1"}),
+            json!({"event": "SubagentStart", "agent_id": "a1", "agent_type": "Explore"}),
+            json!({"event": "SubagentStop", "agent_id": "a1", "agent_type": "Explore", "untyped": false}),
+            json!({"event": "SubagentStop", "agent_id": "a1", "agent_type": "Explore", "untyped": false}),
+        ]
+        .into_iter()
+        .map(hook_line)
+        .collect::<String>();
+        fs::write(&path, text).unwrap();
+        let log = read_log(&path, Some("s"), READ_LIMIT).unwrap();
+        let events: Vec<_> = log.lifecycle.iter().map(|m| m.event.as_str()).collect();
+        assert_eq!(events, ["SubagentStart", "SubagentStop"]);
     }
 }

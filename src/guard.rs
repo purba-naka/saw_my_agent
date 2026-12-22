@@ -73,14 +73,16 @@ impl Manifest {
                 }
                 result => result?,
             }
+            // Lock before the manifest exists, so a readable unfinished
+            // manifest with a free lock always means an abandoned guard.
+            let active = File::create_new(dir.join("active.lock"))?;
+            active.try_lock().map_err(io::Error::from)?;
             let manifest = Self {
                 guard_id,
                 before: before.id.clone(),
                 after: None,
             };
             manifest.save(repo)?;
-            let active = File::create_new(dir.join("active.lock"))?;
-            active.try_lock().map_err(io::Error::from)?;
             return Ok((manifest, active));
         }
     }
@@ -160,23 +162,34 @@ pub fn guard_ids(repo: &Repo) -> Vec<String> {
     ids
 }
 
-fn active_guard(repo: &Repo, id: &str) -> Option<String> {
-    let dir = guard_dir(repo, id).ok()?;
-    let manifest = read_manifest(repo, id)?;
-    if manifest.after.is_some() {
-        return None;
-    }
-    // Shared probes never block one another, even on an abandoned manifest.
-    let lock = regular_file(&dir.join("active.lock"))?;
-    match lock.try_lock_shared() {
-        Err(TryLockError::WouldBlock) => Some(manifest.guard_id),
-        _ => None,
-    }
+/// True while the guard process holds its active lock. Shared probes never
+/// block one another, even on an abandoned manifest.
+fn lock_held(repo: &Repo, id: &str) -> bool {
+    let Some(lock) = guard_dir(repo, id)
+        .ok()
+        .and_then(|dir| regular_file(&dir.join("active.lock")))
+    else {
+        return false;
+    };
+    matches!(lock.try_lock_shared(), Err(TryLockError::WouldBlock))
 }
 
-/// True while the guard's command is still running (its lock is held).
-pub(crate) fn is_running(repo: &Repo, id: &str) -> bool {
-    active_guard(repo, id).is_some()
+/// The guard's record and whether its command is still running, from one
+/// manifest read. The lock is probed first: `execute` saves the finished
+/// manifest before releasing the lock, so an unfinished record read after
+/// the lock was seen free belongs to a guard that will never finish.
+pub(crate) fn guard_status(repo: &Repo, id: &str) -> Option<(GuardRecord, bool)> {
+    let held = lock_held(repo, id);
+    let record = guard_record(repo, id)?;
+    let running = held && record.after.is_none();
+    Some((record, running))
+}
+
+fn active_guard(repo: &Repo, id: &str) -> Option<String> {
+    match guard_status(repo, id)? {
+        (record, true) => Some(record.guard_id),
+        _ => None,
+    }
 }
 
 pub(crate) fn current_guard_id(repo: &Repo) -> Option<String> {
@@ -185,6 +198,18 @@ pub(crate) fn current_guard_id(repo: &Repo) -> Option<String> {
 
 const BEFORE: &str = "saw snapshot: guard before";
 const AFTER: &str = "saw snapshot: guard after";
+
+/// True when `s` is a guard's before snapshot (by message; manifests alone
+/// are not trusted for pairing).
+pub(crate) fn is_guard_before(s: &Snapshot) -> bool {
+    s.message == BEFORE
+}
+
+/// True when `after` is the after snapshot that names `before` as its
+/// before snapshot, the same link `last_session` relies on.
+pub(crate) fn is_guard_pair(before: &Snapshot, after: &Snapshot) -> bool {
+    is_guard_before(before) && linked_before(after) == Some(before.id.as_str())
+}
 
 /// The most recent guard session. `after` is `None` when the session did not
 /// finish (crash, closed terminal), so only the recovery point is known.
@@ -300,7 +325,9 @@ pub(crate) fn execute(
         .map_err(|e| failure("spawn", None, e))?
         .wait_guard(limit)
         .map_err(|e| failure("wait", None, e))?;
-    drop(active);
+    // `active` stays locked until the finished manifest is saved (or until
+    // an early return drops it), so readers never see a released lock with
+    // an unfinished manifest for a guard that is still finishing.
     let after = crate::workspace::failpoint("guard-after")
         .and_then(|()| snapshot::create(repo, Some(&format!("guard after {}", before.id))))
         .map_err(|e| failure("after snapshot", Some(status), e))?
@@ -313,6 +340,7 @@ pub(crate) fn execute(
             Error::io("finishing guard manifest", e),
         )
     })?;
+    drop(active);
     let changes = diff::diff_trees(repo.git(), &before.tree, &after.tree)
         .map_err(|e| failure("diff", Some(status), e))?;
     Ok(GuardReport {
@@ -384,6 +412,58 @@ mod tests {
         drop(lease);
         assert_eq!(active_guard(&repo, &a.guard_id), None);
         assert_eq!(active_guard(&repo, &b.guard_id), Some(b.guard_id.clone()));
+    }
+
+    #[test]
+    fn status_comes_from_one_record_and_finished_beats_held_lock() {
+        let t = crate::race::common::TempRepo::new();
+        t.write("a", "1");
+        t.commit_all("base");
+        let repo = Repo::open(t.path()).unwrap();
+        let before = snapshot::create(&repo, Some("guard before"))
+            .unwrap()
+            .snapshot;
+        let (mut m, lease) = Manifest::start(&repo, &before).unwrap();
+        let (record, running) = guard_status(&repo, &m.guard_id).unwrap();
+        assert!(running && record.after.is_none());
+
+        // The window `execute` now has: manifest finished, lock not yet
+        // released. It must read as finished, never as running.
+        m.after = Some(before.id.clone());
+        m.save(&repo).unwrap();
+        let (record, running) = guard_status(&repo, &m.guard_id).unwrap();
+        assert!(!running && record.after.is_some());
+        drop(lease);
+        assert!(!guard_status(&repo, &m.guard_id).unwrap().1);
+    }
+
+    #[test]
+    fn guard_pairs_need_matching_messages() {
+        let t = crate::race::common::TempRepo::new();
+        t.write("a", "1");
+        t.commit_all("base");
+        let repo = Repo::open(t.path()).unwrap();
+        let r = run(&repo, t.path(), &["git".into(), "--version".into()]).unwrap();
+        assert!(is_guard_before(&r.before) && is_guard_pair(&r.before, &r.after));
+        assert!(!is_guard_pair(&r.after, &r.before), "swapped");
+        assert!(!is_guard_before(&r.after));
+        t.write("a", "2");
+        let manual = snapshot::create(&repo, None).unwrap().snapshot;
+        assert!(!is_guard_pair(&manual, &r.after) && !is_guard_pair(&r.before, &manual));
+    }
+
+    #[test]
+    fn after_failure_still_releases_lock() {
+        let t = crate::race::common::TempRepo::new();
+        t.write("a", "base");
+        t.commit_all("base");
+        let repo = Repo::open(t.path()).unwrap();
+        crate::workspace::arm_failpoint("guard-after");
+        let command = ["git".to_string(), "--version".to_string()];
+        assert!(execute(&repo, t.path(), &command, None, true).is_err());
+        let id = guard_ids(&repo).pop().unwrap();
+        let (record, running) = guard_status(&repo, &id).unwrap();
+        assert!(record.after.is_none() && !running);
     }
 
     #[test]
