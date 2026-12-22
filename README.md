@@ -16,10 +16,11 @@
 |---|---|
 | See every tool call, its input, status and duration | `activity` |
 | See which files changed during a session, with diffs | `activity`, `show` |
+| Notice unknown packages and other risky steps an agent took | `activity` (Attention) |
 | Undo what an agent did, untracked files included | `guard` + `restore` |
 | Try several models on one task and keep the best | `race`, `compare`, `adopt` |
 
-> **Status: experimental (0.5.1).** Tested on Windows and Linux; macOS is unverified. It is not a backup or a sandbox, so keep normal backups.
+> **Status: experimental (0.6.0).** Tested on Windows and Linux; macOS is unverified. It is not a backup or a sandbox, so keep normal backups.
 
 ## Install
 
@@ -60,9 +61,19 @@ saw-my-agent restore <id> --apply    # takes a safety snapshot, then restores
 | `q` | Quit |
 
 - A **Changes** row lists the files of each guard or race attempt. These are *all* working-tree changes while the command ran, your own edits included; ignored files are not captured.
-- An **Insights** row lists what is worth a second look (sensitive paths, files outside the checkout, changed manifests, repeated or failing calls, changes without an edit call), each with the calls behind it, plus tool timing and file use. These are observations, not verdicts, and nothing is blocked.
+- An **Attention** row appears when an agent did something that can let foreign code in: a package from Git or another registry, a package that runs a script on install, `curl … | sh`, or a change to files that run by themselves (`.claude/`, `.vscode/tasks.json`, CI). Each finding names the calls or files behind it and what to do. New packages from the usual registry are one line. See [what it cannot see](#attention-limits).
+- An **Insights** row lists what is worth a second look (sensitive paths, files outside the checkout, repeated or failing calls, changes without an edit call), each with the calls behind it, plus tool timing and file use. These are observations, not verdicts, and nothing is blocked.
 - Subagent calls nest under the `Agent` call that launched them. When that link is unknown they stay flat, marked `↳`.
-- Plain text and JSON: `activity --text [--expand]`, add `--changes` for files and patches, or use `--json`.
+- Plain text and JSON: `activity --text [--expand]`, add `--changes` for files and patches or `--attention` for the findings above, or use `--json`.
+
+### Attention limits
+
+- It works offline and **does not look up known vulnerabilities (CVE)**. No finding does not mean safe.
+- It tells you afterwards: an install script has already run, and `restore` cannot take back stolen credentials. To stop bad packages before they install, use a tool such as [Safe Chain](https://github.com/AikidoSec/safe-chain), [Supply Chain Firewall](https://github.com/DataDog/supply-chain-firewall) or [Socket Firewall](https://github.com/SocketDev/sfw-free).
+- npm, Python (pip, uv) and Cargo are read. Lockfiles of pnpm, yarn, bun and Poetry are not, and the report says so.
+- Use `guard`: without it only the commands are known, not what was really installed.
+- Commands are read, not run: variables, script files and code inside a heredoc are not followed. npm `overrides` are not read.
+- Findings hide passwords and tokens in addresses. The recorded call below a finding is shown as it was, like everywhere in `activity`.
 
 ## Supported agents
 
@@ -134,7 +145,7 @@ Logs stay local in `.git/saw/`, but **can contain secrets**.
 |---|---|
 | `init`, `doctor [--fix]` | Set up state; check Git, snapshots and interrupted runs |
 | `guard [--timeout s] -- <cmd...>` | Snapshot, run, snapshot, summarise |
-| `activity [session]` | Browse calls and changes (`--text`, `--expand`, `--changes`, `--insights`) |
+| `activity [session]` | Browse calls and changes (`--text`, `--expand`, `--changes`, `--insights`, `--attention`) |
 | `hook` | `--install`, `--uninstall`, `--status`, `--print-config`, `--maki`, `--global`, `--apply` |
 | `show [id]`, `diff <a> [b]`, `log [--runs]` | Inspect snapshots and runs |
 | `snapshot [-m msg]` | Take a snapshot by hand |

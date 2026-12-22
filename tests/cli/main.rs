@@ -4,6 +4,7 @@
 mod common;
 
 mod activity;
+mod attention;
 mod basics;
 mod clean;
 mod doctor;

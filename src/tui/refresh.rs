@@ -40,6 +40,7 @@ impl App {
         let detail_offset = detail_offset(before);
         let change_anchor = selected.and_then(|r| self.change_anchor(r, before));
         let insight_anchor = selected.and_then(|r| self.insight_anchor(r, before));
+        let attention_anchor = selected.and_then(|r| self.attention_anchor(r, before));
         // Before the equality check: a guard can finish while its hook
         // session stays unchanged.
         let dropped = self.forget_changing_sets(&next);
@@ -55,12 +56,16 @@ impl App {
         let anchor = selected.and_then(|r| self.call_anchor(r, &next, &positions));
         let old = std::mem::replace(&mut self.sessions, next);
         self.forget_insights(&old);
+        self.forget_attention(&old);
         self.restore_call_selection(anchor, detail_offset);
         if let Some(anchor) = change_anchor {
             self.restore_change_selection(anchor);
         }
         if let Some(anchor) = insight_anchor {
             self.restore_insight_selection(anchor);
+        }
+        if let Some(anchor) = attention_anchor {
+            self.restore_attention_selection(anchor);
         }
     }
 

@@ -5,19 +5,6 @@ use super::{Observation, ObservationKind, one_line};
 use crate::activity::{Session, Source, hidden_calls};
 use crate::snapshot::sensitive;
 
-const MANIFESTS: [&str; 10] = [
-    "Cargo.toml",
-    "Cargo.lock",
-    "package.json",
-    "package-lock.json",
-    "yarn.lock",
-    "pnpm-lock.yaml",
-    "requirements.txt",
-    "pyproject.toml",
-    "go.mod",
-    "go.sum",
-];
-
 /// Changed files that no recorded call edited. Only checked when every edit
 /// call would have been seen; otherwise a note says it was not.
 pub(super) fn changed_without_edit(
@@ -155,28 +142,12 @@ fn shared_folder<'a>(files: &[&'a FileUse]) -> Option<&'a str> {
         .then_some(first)
 }
 
-pub(super) fn manifests(index: &FileIndex) -> Vec<Observation> {
-    index
-        .files()
-        .filter(|f| f.changed.is_some() && is_manifest(&f.path))
-        .map(|f| {
-            let what = "Dependency or CI file changed";
-            about(ObservationKind::ManifestChanged, what, f)
-        })
-        .collect()
-}
-
 /// `.env.example` and the like are committed placeholders.
 fn is_template(path: &str) -> bool {
     let path = path.to_ascii_lowercase();
     [".example", ".sample", ".template"]
         .iter()
         .any(|end| path.ends_with(end))
-}
-
-fn is_manifest(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    MANIFESTS.contains(&name) || path.starts_with(".github/workflows/")
 }
 
 /// An observation about one file, resting on every call that named it.

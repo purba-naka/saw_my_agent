@@ -4,6 +4,7 @@
 //! (read event -> `App::handle_key` -> draw) so the logic is testable with
 //! `TestBackend` and no real terminal.
 
+mod attention_rows;
 mod change_rows;
 mod draw;
 mod entry_view;
@@ -48,6 +49,12 @@ pub enum RowKind {
     File,
     /// A patch line, or a note under a change set (`file == NOTE_ROW`).
     Patch,
+    /// Header of a session's attention findings.
+    Attention,
+    /// One finding (`set` is its index).
+    Finding,
+    /// A line under finding `set`, or a closing note (`set == NOTE_ROW`).
+    FindingLine,
     /// Header of a session's insights.
     Insights,
     /// One thing to review (`set` is its index).
@@ -58,7 +65,8 @@ pub enum RowKind {
     InsightLine,
 }
 
-/// `Row::file` of a note line that belongs to the whole change set.
+/// `Row::file` of a note line that belongs to the whole change set, and
+/// `Row::set` of one that belongs to the whole attention block.
 const NOTE_ROW: usize = usize::MAX;
 
 /// One visible line of the flattened tree.
@@ -100,6 +108,10 @@ pub struct App {
     /// sessions moving in the list.
     open_sets: HashSet<(String, usize)>,
     open_files: HashSet<(String, usize, usize)>,
+    /// Sessions with opened attention, and the opened findings.
+    open_attention: HashSet<String>,
+    open_findings: HashSet<(String, String)>,
+    attention_cache: RefCell<attention_rows::AttentionCache>,
     /// Sessions with opened insights, and the opened observations.
     open_insights: HashSet<String>,
     open_evidence: HashSet<(String, String)>,
@@ -137,6 +149,9 @@ impl App {
             stale: false,
             open_sets: HashSet::new(),
             open_files: HashSet::new(),
+            open_attention: HashSet::new(),
+            open_findings: HashSet::new(),
+            attention_cache: RefCell::default(),
             open_insights: HashSet::new(),
             open_evidence: HashSet::new(),
             insight_cache: RefCell::default(),

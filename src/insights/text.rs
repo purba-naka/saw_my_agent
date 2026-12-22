@@ -68,7 +68,7 @@ fn push_observations(out: &mut String, found: &[Observation], session: &Session,
 }
 
 /// `clock tool target`.
-fn evidence_line(e: &Entry, colour: bool) -> String {
+pub(crate) fn evidence_line(e: &Entry, colour: bool) -> String {
     let time = crate::timefmt::utc(e.ts_ms / 1000);
     let time = time.get(TIME_OF_DAY).unwrap_or("--:--:--");
     format!(

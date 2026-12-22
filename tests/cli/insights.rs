@@ -90,7 +90,7 @@ fn insights_read_change_sets_without_the_changes_flag() {
     );
     let text = ok(&t, &["activity", "--text", "--insights"]);
     assert!(
-        text.contains("Dependency or CI file changed: Cargo.toml"),
+        text.contains("A        Cargo.toml") && !text.contains("Observations"),
         "{text}"
     );
     let found = json(&t, &["--json", "activity", "--insights"]);

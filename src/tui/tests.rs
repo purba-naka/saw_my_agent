@@ -1,3 +1,4 @@
+mod attention;
 mod changes;
 mod insights;
 mod tree;

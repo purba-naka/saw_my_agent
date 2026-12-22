@@ -19,6 +19,7 @@ mod review;
 mod stats;
 mod text;
 
+pub(crate) use text::evidence_line;
 pub use text::render_text;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -82,7 +83,6 @@ pub enum ObservationKind {
     ChangedWithoutEdit,
     Sensitive,
     OutsideCheckout,
-    ManifestChanged,
 }
 
 /// Everything that can be said about `session`. `changes` are its guard or
@@ -172,7 +172,6 @@ pub fn analyse(session: &Session, changes: &[ChangeSet], root: &Path) -> Insight
         // A guard-only run has no calls to check.
         Source::Guard => {}
     }
-    observations.extend(review::manifests(&index));
     notes.push("File access by shell commands is not covered.".into());
 
     Insights {
@@ -187,6 +186,36 @@ pub fn analyse(session: &Session, changes: &[ChangeSet], root: &Path) -> Insight
     }
 }
 
+/// A file that calls edited or a change set names, in one comparable form.
+pub(crate) struct TouchedFile {
+    pub path: String,
+    /// Whatever their outcome.
+    pub edit_calls: Vec<usize>,
+    /// A change set shows that the content is different.
+    pub changed: bool,
+}
+
+/// Deleted files are left out: they no longer do anything.
+pub(crate) fn touched_files(
+    session: &Session,
+    changes: &[ChangeSet],
+    root: &Path,
+) -> Vec<TouchedFile> {
+    let index = files::index(session, changes, root);
+    let touched = |f: &&files::FileUse| match f.changed {
+        Some(letter) => letter != 'D',
+        None => !f.edit_calls.is_empty(),
+    };
+    let files = index.files().filter(touched);
+    files
+        .map(|f| TouchedFile {
+            path: f.path.clone(),
+            edit_calls: f.edit_calls.clone(),
+            changed: f.changed.is_some(),
+        })
+        .collect()
+}
+
 /// Read from disk, not from git: a linked worktree has a `.git` file, and the
 /// main checkout lists its linked ones under `.git/worktrees`.
 fn has_linked_worktrees(root: &Path) -> bool {
@@ -196,7 +225,7 @@ fn has_linked_worktrees(root: &Path) -> bool {
 }
 
 /// Recorded names and paths are untrusted: escape them and keep them on one line.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     sanitize_diagnostic(text, 400).replace(['\n', '\t'], " ")
 }
 

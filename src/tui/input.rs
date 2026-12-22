@@ -52,6 +52,9 @@ impl App {
                     RowKind::Changes
                     | RowKind::File
                     | RowKind::Patch
+                    | RowKind::Attention
+                    | RowKind::Finding
+                    | RowKind::FindingLine
                     | RowKind::Insights
                     | RowKind::Observation
                     | RowKind::Evidence
@@ -110,6 +113,9 @@ impl App {
             RowKind::Insights | RowKind::Observation | RowKind::Evidence | RowKind::InsightLine => {
                 self.toggle_insight(&r, expand_only)
             }
+            RowKind::Attention | RowKind::Finding | RowKind::FindingLine => {
+                self.toggle_attention(&r, expand_only)
+            }
         }
         self.clamp();
     }
@@ -166,6 +172,9 @@ impl App {
             RowKind::Patch => self.close_patch(&r),
             RowKind::Insights | RowKind::Observation | RowKind::Evidence | RowKind::InsightLine => {
                 self.collapse_insight(&r)
+            }
+            RowKind::Attention | RowKind::Finding | RowKind::FindingLine => {
+                self.collapse_attention(&r)
             }
         }
         self.clamp();
@@ -234,6 +243,8 @@ impl App {
                 self.open_entries.clear();
                 self.open_sets.clear();
                 self.open_files.clear();
+                self.open_attention.clear();
+                self.open_findings.clear();
                 self.open_insights.clear();
                 self.open_evidence.clear();
             }

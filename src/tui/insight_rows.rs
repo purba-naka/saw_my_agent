@@ -19,7 +19,7 @@ use super::{App, Row, RowKind};
 const EVIDENCE: usize = 20;
 const TOP_TOOLS: usize = 8;
 const TOP_FILES: usize = 10;
-const EVIDENCE_INDENT: &str = "      │ ";
+pub(super) const EVIDENCE_INDENT: &str = "      │ ";
 
 /// Per session label. The change sets the result was computed from are kept
 /// with it, so recomputed sets that differ invalidate it.
@@ -107,7 +107,7 @@ impl App {
             ));
             if shown {
                 rows.extend(
-                    evidence_lines(o, &s.entries, width)
+                    evidence_lines(&o.text, &o.calls, &o.paths, &s.entries, width)
                         .into_iter()
                         .map(|line| row(si, RowKind::Evidence, k, line)),
                 );
@@ -315,7 +315,7 @@ fn observation_line(o: &Observation, shown: bool, width: usize) -> Line<'static>
     ])
 }
 
-fn evidence_line(text: &str, style: Style, width: usize) -> Line<'static> {
+pub(super) fn evidence_line(text: &str, style: Style, width: usize) -> Line<'static> {
     let room = width.saturating_sub(Line::raw(EVIDENCE_INDENT).width());
     Line::from(vec![
         Span::styled(EVIDENCE_INDENT, Style::default().fg(Color::Cyan)),
@@ -323,12 +323,19 @@ fn evidence_line(text: &str, style: Style, width: usize) -> Line<'static> {
     ])
 }
 
-/// The calls and paths one observation rests on.
-fn evidence_lines(o: &Observation, entries: &[Entry], width: usize) -> Vec<Line<'static>> {
+/// What one observation or finding rests on: its text when the row cuts it
+/// off, then calls and paths.
+pub(super) fn evidence_lines(
+    text: &str,
+    calls: &[usize],
+    paths: &[String],
+    entries: &[Entry],
+    width: usize,
+) -> Vec<Line<'static>> {
     let gray = Style::default().fg(Color::Gray);
     let mut out = Vec::new();
     // The observation row cuts long text off, so repeat it in full here.
-    let text = one_line(&o.text);
+    let text = one_line(text);
     let room = width.saturating_sub(Line::raw(EVIDENCE_INDENT).width());
     if Line::raw(text.as_str()).width() + 6 > width {
         let mut wrapped = Vec::new();
@@ -341,12 +348,7 @@ fn evidence_lines(o: &Observation, entries: &[Entry], width: usize) -> Vec<Line<
             out.push(evidence_line(&text, dim(), width));
         }
     };
-    for e in o
-        .calls
-        .iter()
-        .take(EVIDENCE)
-        .filter_map(|&i| entries.get(i))
-    {
+    for e in calls.iter().take(EVIDENCE).filter_map(|&i| entries.get(i)) {
         let time = if e.ts_ms == 0 {
             "--:--:--".into()
         } else {
@@ -359,14 +361,14 @@ fn evidence_lines(o: &Observation, entries: &[Entry], width: usize) -> Vec<Line<
         );
         out.push(evidence_line(&text, gray, width));
     }
-    more(&mut out, o.calls.len(), "calls");
+    more(&mut out, calls.len(), "calls");
     // Calls show their own path; list paths only when a call does not.
     let unnamed = |&i: &usize| entries.get(i).is_some_and(|e| e.tool == "batch");
-    if o.calls.is_empty() || o.calls.iter().any(unnamed) {
-        for path in o.paths.iter().take(EVIDENCE) {
+    if calls.is_empty() || calls.iter().any(unnamed) {
+        for path in paths.iter().take(EVIDENCE) {
             out.push(evidence_line(&one_line(path), gray, width));
         }
-        more(&mut out, o.paths.len(), "paths");
+        more(&mut out, paths.len(), "paths");
     }
     out
 }

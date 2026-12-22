@@ -1,0 +1,12 @@
+[project]
+name = "shop"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.29.0",
+    "idna==3.7",
+    "six",
+]
+
+[tool.uv.sources]
+six = { git = "https://github.com/benjaminp/six", rev = "1.16.0" }

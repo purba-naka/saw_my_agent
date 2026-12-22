@@ -140,6 +140,9 @@ pub enum Command {
         /// Add observations, tool timing and file use per session to --text or --json output.
         #[arg(long, conflicts_with_all = ["storage", "prune_days", "recover_prune"])]
         insights: bool,
+        /// Add new packages, their origin and other risky steps per session to --text or --json output.
+        #[arg(long, conflicts_with_all = ["storage", "prune_days", "recover_prune"])]
+        attention: bool,
         /// Report hook log and quarantine sizes.
         #[arg(long,conflicts_with_all=["prune_days","recover_prune","session","text"])]
         storage: bool,

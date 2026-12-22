@@ -184,7 +184,7 @@ fn refresh_keeps_state_and_selection_and_recomputes() {
     assert_eq!(app.current().unwrap().kind, RowKind::Insights);
 }
 
-fn manifest_set() -> ChangeSet {
+fn sensitive_set() -> ChangeSet {
     ChangeSet {
         origin: "guard g1".into(),
         from: Some("a".repeat(40)),
@@ -192,7 +192,7 @@ fn manifest_set() -> ChangeSet {
         before: Some("c".repeat(40)),
         changes: Some(vec![Change {
             status: Status::Modified,
-            path: "Cargo.toml".into(),
+            path: "deploy.pem".into(),
             old_mode: "100644".into(),
             new_mode: "100644".into(),
             old_oid: "1".repeat(40),
@@ -223,7 +223,7 @@ fn guard_session_without_calls_shows_changes_only_insights() {
             .borrow_mut()
             .insert("guard g1".into(), Rc::new(vec![set]));
     };
-    cache(&app, manifest_set());
+    cache(&app, sensitive_set());
     assert!(
         texts(&app)
             .iter()
@@ -232,18 +232,18 @@ fn guard_session_without_calls_shows_changes_only_insights() {
     open_evidence(&mut app);
     let evidence = lines(&app, RowKind::Evidence);
     assert!(
-        evidence.iter().any(|l| l.ends_with("Cargo.toml")),
+        evidence.iter().any(|l| l.ends_with("deploy.pem")),
         "{evidence:?}"
     );
     select(&mut app, RowKind::Evidence);
     let mut next = app.sessions.clone();
     next[0].ended_ms = Some(next[0].started_ms + 1);
-    cache(&app, manifest_set());
+    cache(&app, sensitive_set());
     app.refresh(Ok(next));
     assert!(app.current().is_some());
 
     // New change sets for an unchanged session are picked up too.
-    let mut empty = manifest_set();
+    let mut empty = sensitive_set();
     empty.changes = Some(Vec::new());
     cache(&app, empty);
     assert!(find(&app, RowKind::Insights).is_none());
@@ -256,7 +256,7 @@ fn refresh_keeps_the_selected_call_when_only_change_sets_move() {
     let running = ChangeSet {
         changes: None,
         note: Some(crate::changes::STILL_RUNNING.into()),
-        ..manifest_set()
+        ..sensitive_set()
     };
     app.change_cache
         .borrow_mut()

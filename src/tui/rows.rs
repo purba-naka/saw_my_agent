@@ -121,6 +121,7 @@ impl App {
             }
             if !self.filters_active() {
                 self.push_changes(si, width, &mut rows);
+                self.push_attention(si, width, &mut rows);
                 self.push_insights(si, width, &mut rows);
             }
             let (parents, children) = link_children(&s.entries, &vis);

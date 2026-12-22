@@ -164,29 +164,3 @@ fn sensitive_paths_one_observation_each() {
     assert!(found[2].calls.is_empty());
     assert!(found[2].text.contains("changed (A)"));
 }
-
-#[test]
-fn dependency_and_ci_changes() {
-    let changes = [changed(&[
-        ("Cargo.toml", Status::Modified),
-        ("web/package-lock.json", Status::Modified),
-        (".github/workflows/ci.yml", Status::Added),
-        ("src/Cargo.toml.rs", Status::Modified),
-        ("docs/workflows/a.yml", Status::Modified),
-    ])];
-    let i = run(Vec::new(), &changes);
-    let mut paths: Vec<&str> = of(&i, ObservationKind::ManifestChanged)
-        .iter()
-        .map(|o| o.paths[0].as_str())
-        .collect();
-    // The order depends on how the platform compares names.
-    paths.sort_unstable();
-    assert_eq!(
-        paths,
-        [
-            ".github/workflows/ci.yml",
-            "Cargo.toml",
-            "web/package-lock.json"
-        ]
-    );
-}
