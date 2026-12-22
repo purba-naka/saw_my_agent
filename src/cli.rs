@@ -43,8 +43,8 @@ pub enum Command {
         check: Option<String>,
         #[arg(long)]
         setup: Option<String>,
-        /// Forwarded as `--permission-mode` to real agents (e.g. acceptEdits).
-        /// Without it, non-interactive agents usually refuse edits.
+        /// Forwarded as `--permission-mode` to Claude Code (e.g. acceptEdits);
+        /// without it, Claude refuses edits. Not accepted with maki agents.
         #[arg(long)]
         permission_mode: Option<String>,
     },
@@ -172,9 +172,21 @@ pub enum Command {
         /// Confirm global installation or local/global removal.
         #[arg(long, conflicts_with_all=["status","print_config"])]
         apply: bool,
-        /// Print the Claude Code settings that enable the hook.
+        /// Print the Claude Code settings (with --maki: the Maki plugin) that
+        /// enable the hook.
         #[arg(long)]
         print_config: bool,
+        /// The caller is Maki, not Claude Code.
+        #[arg(long, conflicts_with_all=["install","uninstall","status","apply"])]
+        maki: bool,
+        /// Read the event from this file instead of stdin.
+        #[arg(
+            long,
+            value_name = "PATH",
+            requires = "maki",
+            conflicts_with = "print_config"
+        )]
+        payload_file: Option<PathBuf>,
     },
     /// Snapshot, run a command in place, snapshot again, and summarize changes.
     Guard {

@@ -3,7 +3,7 @@
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
-use crate::activity::{is_mcp, mcp_server};
+use crate::activity::mcp_parts;
 use crate::error::sanitize_diagnostic;
 use crate::timefmt::utc;
 
@@ -28,15 +28,9 @@ pub(super) fn clock(ts_ms: u64) -> String {
 
 /// `mcp__github__create_issue` -> `github›create_issue`.
 pub(super) fn display_tool(tool: &str) -> String {
-    match mcp_server(tool) {
-        Some(server) if is_mcp(tool) => {
-            let name = tool
-                .strip_prefix("mcp__")
-                .and_then(|r| r.split_once("__"))
-                .map_or("", |(_, n)| n);
-            format!("{}›{}", clean(server), clean(name))
-        }
-        _ => clean(tool),
+    match mcp_parts(tool) {
+        Some((server, method)) => format!("{}›{}", clean(server), clean(method)),
+        None => clean(tool),
     }
 }
 

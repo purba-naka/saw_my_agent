@@ -97,6 +97,8 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             apply,
             print_config,
             status,
+            maki,
+            payload_file,
         } => hook::hook(
             cli,
             &start,
@@ -106,6 +108,8 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             *apply,
             *print_config,
             *status,
+            *maki,
+            payload_file.as_deref(),
         ),
         Command::Activity {
             session,

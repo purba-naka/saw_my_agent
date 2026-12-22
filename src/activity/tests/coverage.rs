@@ -56,13 +56,19 @@ fn hook_records_the_directory_only_for_relative_paths() {
     let repo = Repo::open(t.path()).unwrap();
     fs::create_dir(t.path().join("sub")).unwrap();
     let cwd = t.path().join("sub");
-    for (id, path) in [("rel", "a.rs".into()), ("abs", cwd.join("a.rs"))] {
+    let batch = json!({"tool_calls": [{"tool": "edit", "parameters": {"path": "a.rs"}}]});
+    for (id, tool, input) in [
+        ("rel", "Read", json!({"file_path": "a.rs"})),
+        ("maki", "edit", json!({"path": "a.rs"})),
+        ("batch", "batch", batch),
+        ("abs", "Read", json!({"file_path": cwd.join("a.rs")})),
+    ] {
         let payload = json!({
             "session_id": id,
             "cwd": cwd,
             "hook_event_name": "PostToolUse",
-            "tool_name": "Read",
-            "tool_input": {"file_path": path},
+            "tool_name": tool,
+            "tool_input": input,
         });
         record_hook(payload.to_string().as_bytes(), t.path()).unwrap();
     }
@@ -71,7 +77,9 @@ fn hook_records_the_directory_only_for_relative_paths() {
         let found = sessions.iter().find(|s| s.label == label).unwrap();
         found.entries[0].cwd.clone()
     };
-    assert_eq!(cwd_of("hook rel"), Some(cwd.to_string_lossy().into_owned()));
+    for label in ["hook rel", "hook maki", "hook batch"] {
+        assert_eq!(cwd_of(label), Some(cwd.to_string_lossy().into_owned()));
+    }
     assert_eq!(cwd_of("hook abs"), None);
 }
 

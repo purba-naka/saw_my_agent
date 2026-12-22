@@ -11,19 +11,24 @@ mod reader;
 mod sessions;
 mod settings;
 mod text;
+mod tools;
 mod writer;
 
 #[cfg(test)]
 mod tests;
 
-pub use hook::{Lifecycle, record_hook, record_scoped_hook};
-pub use model::{Entry, IDENTIFYING_FIELDS, RecordingMode, cap_input, is_mcp, mcp_server, now_ms};
+pub use hook::{Lifecycle, maki_plugin, record_hook, record_scoped_hook};
+pub use model::{Entry, IDENTIFYING_FIELDS, RecordingMode, cap_input, now_ms};
 pub use reader::load;
 pub use sessions::{Session, Source, activity_dir, discover, discover_matching};
 pub use settings::{
     HOOK_COMMAND, HookChange, HookStatus, change_global_hook, change_hook, hook_config, hook_status,
 };
 pub use text::{describe, format_duration, render_text, summary};
+pub use tools::{
+    batched, canonical, file_calls, file_path, hidden_calls, is_mcp, launches, mcp_parts,
+    mcp_server,
+};
 pub use writer::{Recorder, Writer};
 
 /// One tool input is kept whole up to this size; larger ones keep a preview.

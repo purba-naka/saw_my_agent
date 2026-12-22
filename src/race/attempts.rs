@@ -82,6 +82,14 @@ fn validate_request(agents: &[String], permission_mode: Option<&str>) -> Result<
     }
     for spec in agents {
         runner::validate(spec)?;
+        // Dropping the flag for Maki would run it with fewer limits than asked.
+        if permission_mode.is_some() && spec.split(':').next() == Some("maki") {
+            return Err(Error::Usage(
+                "maki does not accept --permission-mode in a race; it applies its own \
+                 permissions.toml. Leave the flag out, or race maki separately"
+                    .into(),
+            ));
+        }
     }
     Ok(())
 }

@@ -11,6 +11,7 @@ use super::model::{Entry, RecordingMode, clean_tool, now_ms, truncate_utf8};
 use super::reader::check_path;
 use super::sessions::activity_dir;
 use super::settings::{HOOK_COMMAND, scan, settings_bytes};
+use super::tools::file_calls;
 use super::writer::{Writer, open_options};
 use super::{EVENTS, agent_name, identifier, valid_session};
 use crate::error::{Error, Result};
@@ -41,10 +42,28 @@ pub struct Lifecycle {
 const MAX_CWD_BYTES: usize = 4096;
 
 pub fn record_hook(payload: &[u8], start: &Path) -> Result<()> {
-    record_scoped_hook(payload, start, false)
+    record_scoped_hook(payload, start, false, false)
 }
 
-pub fn record_scoped_hook(payload: &[u8], start: &Path, global: bool) -> Result<()> {
+/// The Lua plugin that sends Maki's tool calls here, shaped as Claude Code
+/// hook payloads.
+pub fn maki_plugin(global: bool) -> String {
+    let plugin = include_str!("maki.lua");
+    if global {
+        plugin
+            .replace(
+                "@FOLDER@",
+                r"%APPDATA%\maki on Windows, ~/.config/maki elsewhere",
+            )
+            .replace("local GLOBAL = false", "local GLOBAL = true")
+    } else {
+        plugin.replace("@FOLDER@", "<project>/.maki")
+    }
+}
+
+/// `global`: the hook covers every repository, so it records metadata only.
+/// `maki`: Claude Code's settings say nothing about this caller.
+pub fn record_scoped_hook(payload: &[u8], start: &Path, global: bool, maki: bool) -> Result<()> {
     if std::env::var_os("SAW_RACE_CHILD").is_some() {
         return Ok(());
     }
@@ -64,7 +83,7 @@ pub fn record_scoped_hook(payload: &[u8], start: &Path, global: bool) -> Result<
     let Some(repo) = payload_repo(v["cwd"].as_str(), start, global)? else {
         return Ok(());
     };
-    if global && covered_locally(&repo, event) {
+    if global && !maki && covered_locally(&repo, event) {
         return Ok(());
     }
     let mut mode = RecordingMode::for_repo(&repo);
@@ -89,7 +108,7 @@ pub fn record_scoped_hook(payload: &[u8], start: &Path, global: bool) -> Result<
         let mut entry = tool_entry(&v, &lifecycle, tool, mode);
         if !entry.input.is_null() {
             entry.root = Some(repo.root().to_string_lossy().into_owned());
-            entry.cwd = base_of_relative_path(v["cwd"].as_str(), &entry.input);
+            entry.cwd = base_of_relative_path(v["cwd"].as_str(), tool, &entry.input);
         }
         let mut record = serde_json::to_value(entry)?;
         record["event"] = json!(event);
@@ -226,10 +245,10 @@ fn tool_entry(v: &Value, lifecycle: &Lifecycle, tool: &str, mode: RecordingMode)
 
 /// The payload's `cwd`, kept only when a relative path cannot be read without
 /// it.
-fn base_of_relative_path(cwd: Option<&str>, input: &Value) -> Option<String> {
-    let relative = ["file_path", "notebook_path"]
-        .iter()
-        .filter_map(|key| input[*key].as_str())
+fn base_of_relative_path(cwd: Option<&str>, tool: &str, input: &Value) -> Option<String> {
+    let relative = file_calls(tool, input)
+        .into_iter()
+        .filter_map(|(_, path)| path)
         .any(|path| !Path::new(path).has_root());
     cwd.filter(|_| relative)
         .map(|cwd| truncate_utf8(cwd, MAX_CWD_BYTES).to_owned())

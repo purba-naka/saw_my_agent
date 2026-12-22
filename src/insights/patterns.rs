@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use super::files::FileIndex;
 use super::{Observation, ObservationKind, one_line};
-use crate::activity::Entry;
+use crate::activity::{Entry, canonical};
 
 const REPEATS: usize = 3;
 const STREAK: usize = 3;
@@ -100,6 +100,10 @@ pub(super) fn rereads(entries: &[Entry], index: &FileIndex) -> Vec<Observation> 
         let mut ranges: HashMap<_, Vec<usize>> = HashMap::new();
         for &i in &file.read_calls {
             let e = &entries[i];
+            // A batch has no range of its own to compare.
+            if canonical(&e.tool) != "Read" {
+                continue;
+            }
             let range = format!("{} {}", e.input["offset"], e.input["limit"]);
             ranges
                 .entry((&e.agent_id, &e.parent_call, range))

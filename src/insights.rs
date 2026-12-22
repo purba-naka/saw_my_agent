@@ -9,7 +9,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::activity::{Session, Source};
+use crate::activity::{Session, Source, hidden_calls};
 use crate::changes::ChangeSet;
 use crate::error::sanitize_diagnostic;
 
@@ -110,6 +110,16 @@ pub fn analyse(session: &Session, changes: &[ChangeSet], root: &Path) -> Insight
         notes.push(format!(
             "{} file-tool call(s) have no recorded path; per-file counts may be low.",
             index.without_path
+        ));
+    }
+    let hidden = entries
+        .iter()
+        .map(|e| hidden_calls(&e.tool, &e.input))
+        .sum::<usize>();
+    if hidden > 0 && session.source == Source::Hook {
+        notes.push(format!(
+            "{hidden} subagent or script call(s) do not report the calls they make; per-file \
+             counts may be low."
         ));
     }
     let unknown_sets = changes.iter().filter(|c| c.changes.is_none()).count();

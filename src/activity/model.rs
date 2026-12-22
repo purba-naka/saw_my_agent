@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::reader::check_path;
+use super::tools::canonical;
 use super::{MAX_INPUT_BYTES, PREVIEW_BYTES};
 use crate::store::Repo;
 
@@ -19,9 +20,10 @@ const MAX_MODE_BYTES: u64 = 64;
 /// Top-level string fields a truncated input also keeps, so a large call can
 /// still be identified (ADR 0009). Never add content-bearing fields such as
 /// `content`, `old_string` or `prompt`.
-pub const IDENTIFYING_FIELDS: [&str; 6] = [
+pub const IDENTIFYING_FIELDS: [&str; 7] = [
     "file_path",
     "notebook_path",
+    "path",
     "command",
     "pattern",
     "url",
@@ -123,7 +125,7 @@ fn truncate_escaped(s: &str, max: usize) -> &str {
 /// `description` labels an agent launch, but other tools (MCP issue trackers
 /// and the like) put body text in it.
 fn keeps(tool: &str, key: &str) -> bool {
-    key != "description" || matches!(tool, "Agent" | "Task")
+    key != "description" || matches!(canonical(tool), "Agent" | "Task")
 }
 
 /// Keeps small inputs as they are; replaces huge ones with a marker, a
@@ -206,13 +208,4 @@ impl RecordingMode {
             Self::Full => cap_input(tool, value.clone()),
         }
     }
-}
-
-pub fn is_mcp(tool: &str) -> bool {
-    tool.starts_with("mcp__")
-}
-
-/// `mcp__github__create_issue` -> `github`.
-pub fn mcp_server(tool: &str) -> Option<&str> {
-    tool.strip_prefix("mcp__")?.split("__").next()
 }

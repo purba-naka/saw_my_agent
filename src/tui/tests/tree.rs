@@ -124,3 +124,17 @@ fn link_children_lists_children_in_order() {
     assert_eq!(children.get(&0), Some(&vec![1, 3]));
     assert!(!children.contains_key(&2));
 }
+
+#[test]
+fn maki_subagent_calls_nest_under_their_task_call() {
+    let call = |tool: &str, id: &str, parent: Option<&str>| Entry {
+        tool: tool.into(),
+        call_id: Some(id.into()),
+        parent_call: parent.map(str::to_owned),
+        subagent: parent.is_some(),
+        ..Entry::default()
+    };
+    let entries = [call("task", "t1", None), call("read", "t2", Some("t1"))];
+    let (parents, _) = entry_view::link_children(&entries, &[0, 1]);
+    assert_eq!(parents.get(&1), Some(&0));
+}

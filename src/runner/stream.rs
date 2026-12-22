@@ -2,7 +2,7 @@
 //! Only event kinds are written to the log, never their payloads.
 
 use super::Metrics;
-use crate::activity::Recorder;
+use crate::activity::{Recorder, launches};
 use crate::{Error, Result};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
@@ -149,11 +149,9 @@ fn record_blocks(
         return Ok(());
     };
     for block in blocks {
-        if top_level
-            && block["type"] == "tool_use"
-            && matches!(block["name"].as_str(), Some("Agent" | "Task"))
-        {
-            *subagents += 1;
+        if top_level && block["type"] == "tool_use" {
+            let tool = block["name"].as_str().unwrap_or_default();
+            *subagents += launches(tool, &block["input"]) as u64;
         }
         if let Some(rec) = activity.as_mut() {
             record_activity(rec, v, block);

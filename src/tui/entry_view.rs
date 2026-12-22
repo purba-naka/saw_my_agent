@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
-use crate::activity::{Entry, IDENTIFYING_FIELDS, describe, is_mcp, mcp_server};
+use crate::activity::{
+    Entry, IDENTIFYING_FIELDS, canonical, describe, file_path, is_mcp, mcp_parts, mcp_server,
+};
 use crate::error::sanitize_diagnostic;
 use crate::timefmt::utc;
 
@@ -42,7 +44,7 @@ pub(super) fn link_children(entries: &[Entry], vis: &[usize]) -> Links {
     let mut by_call = HashMap::new();
     for &i in vis {
         let e = &entries[i];
-        if matches!(e.tool.as_str(), "Agent" | "Task") {
+        if matches!(canonical(&e.tool), "Agent" | "Task") {
             if let Some(agent) = &e.launched_agent {
                 by_agent.insert(agent.as_str(), i);
             }
@@ -107,7 +109,7 @@ pub(super) fn columns(
             "failed" => (if wide { "✗ FAILED" } else { "✗" }, Color::LightRed),
             _ => (if wide { "? UNKNOWN" } else { "?" }, Color::Yellow),
         };
-        let tool_color = match e.tool.as_str() {
+        let tool_color = match canonical(&e.tool) {
             _ if is_mcp(&e.tool) => Color::Cyan,
             "Bash" | "PowerShell" => Color::LightMagenta,
             "Read" => Color::LightBlue,
@@ -116,17 +118,13 @@ pub(super) fn columns(
             _ => Color::White,
         };
         let tool = mcp_server(&e.tool).unwrap_or(&e.tool);
-        let target = if let Some((_, method)) = e
-            .tool
-            .strip_prefix("mcp__")
-            .and_then(|s| s.split_once("__"))
-        {
+        let target = if let Some((_, method)) = mcp_parts(&e.tool) {
             method.to_string()
         } else if e.input["_truncated"] == true
             && !IDENTIFYING_FIELDS.iter().any(|k| e.input[*k].is_string())
         {
             format!("Input truncated · {} bytes", e.input["_bytes"])
-        } else if let Some(path) = e.input["file_path"].as_str() {
+        } else if let Some(path) = file_path(&e.tool, &e.input) {
             let path = std::path::Path::new(path);
             path.strip_prefix(root)
                 .unwrap_or(path)

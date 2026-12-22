@@ -186,6 +186,36 @@ fn subagent_flag_follows_a_non_null_parent_even_without_a_usable_id() {
     );
 }
 
+/// Shaped as Maki 0.7.4 wrote it (E25): lower-case names, and no
+/// `parent_tool_use_id` key on the main conversation.
+#[test]
+fn maki_subagents_are_counted_and_linked() {
+    let stream = concat!(
+        r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"task","input":{"prompt":"p"}}]}}"#,
+        "\n",
+        r#"{"type":"assistant","parent_tool_use_id":"t1","message":{"content":[{"type":"tool_use","id":"t2","name":"read","input":{"path":"a"}}]}}"#,
+        "\n",
+        r#"{"type":"user","parent_tool_use_id":"t1","message":{"content":[{"type":"tool_result","tool_use_id":"t2","content":"x"}]}}"#,
+        "\n",
+        r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"x"}]}}"#,
+        "\n",
+        r#"{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0,"usage":{"input_tokens":56,"output_tokens":819}}"#,
+        "\n",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("activity.jsonl");
+    let mut rec = Recorder::new(activity::Writer::create_new(&path).unwrap());
+    let m = parse_with(stream.as_bytes(), Vec::new(), Some(&mut rec)).unwrap();
+    rec.finish();
+    assert_eq!((m.subagents, m.cost_usd), (Some(1), None));
+    let (entries, _) = activity::load(&path).unwrap();
+    let got: Vec<_> = entries
+        .iter()
+        .map(|e| (e.tool.as_str(), e.subagent, e.parent_call.as_deref()))
+        .collect();
+    assert_eq!(got, [("task", false, None), ("read", true, Some("t1"))]);
+}
+
 #[test]
 fn permission_mode_must_be_a_plain_word() {
     for ok in ["acceptEdits", "bypassPermissions", "plan"] {

@@ -1,6 +1,7 @@
 mod coverage;
 mod log_values;
 mod settings;
+mod tools;
 mod truncation;
 
 use std::fs;

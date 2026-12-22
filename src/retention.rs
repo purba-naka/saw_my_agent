@@ -150,8 +150,9 @@ fn closed(data: &[u8], id: &str) -> Option<u64> {
             return None;
         }
         match (i, e.event.as_str()) {
-            (0, "SessionStart") => {}
-            (0, _) => return None,
+            (0, name) if name != "SessionStart" => return None,
+            // Repeated when a session is resumed or its agent reloads.
+            (_, "SessionStart") => {}
             (_, "SessionEnd") => end = true,
             (_, "PreToolUse" | "PostToolUse" | "PostToolUseFailure") => {
                 let call: crate::activity::Entry = serde_json::from_slice(line).ok()?;

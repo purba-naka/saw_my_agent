@@ -218,6 +218,20 @@ fn race_sigint_during_setup_cancels_cleanly() {
 }
 
 #[test]
+fn race_rejects_a_permission_mode_for_maki() {
+    let t = TempRepo::new();
+    t.write("a", "base");
+    t.commit_all("base");
+    let mode = ["--permission-mode", "plan"];
+    let agents = ["--agent", "mock:pass", "--agent", "maki:some/model"];
+    let args = [&["race", "--prompt", "p"][..], &agents, &mode].concat();
+    let out = run(t.path(), &args);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("permissions.toml"));
+    assert!(!t.exists(".git/saw/runs"), "nothing may start");
+}
+
+#[test]
 fn race_rejects_permission_mode_that_looks_like_a_flag() {
     let t = TempRepo::new();
     t.write("a", "base");

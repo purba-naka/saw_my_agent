@@ -2,8 +2,9 @@
 
 use std::collections::HashMap;
 
-use super::model::{Entry, IDENTIFYING_FIELDS, is_mcp};
+use super::model::{Entry, IDENTIFYING_FIELDS};
 use super::sessions::Session;
+use super::tools::{batched, canonical, file_path, is_mcp};
 use crate::error::sanitize_diagnostic;
 use crate::style::{self, paint};
 
@@ -43,15 +44,19 @@ pub fn describe(e: &Entry) -> String {
         return "—".into();
     }
     let pick = |keys: &[&str]| keys.iter().find_map(|k| i[*k].as_str()).map(str::to_owned);
-    let text = match e.tool.as_str() {
+    let text = match canonical(&e.tool) {
         "Bash" | "PowerShell" => pick(&["command"]),
         "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => {
-            pick(&["file_path", "notebook_path"])
+            file_path(&e.tool, i).map(str::to_owned)
         }
         "Grep" | "Glob" => pick(&["pattern"]),
         "WebFetch" => pick(&["url"]),
         "WebSearch" => pick(&["query"]),
         "Agent" | "Task" => pick(&["description", "prompt"]),
+        "batch" => batched(&e.tool, i).map(|calls| {
+            let names: Vec<&str> = calls.iter().map(|(tool, _)| *tool).collect();
+            format!("batch of {}", names.join(", "))
+        }),
         _ => None,
     }
     // A truncated input is mostly preview text; any kept field says more.

@@ -35,6 +35,9 @@ fn reject_unproven() {
     ] {
         assert_eq!(closed(bad.as_bytes(), "a"), None);
     }
+    // A reload or resume starts again before the end.
+    let start = data.lines().next().unwrap();
+    assert_eq!(closed(format!("{start}\n{data}").as_bytes(), "a"), Some(2));
     fs::write(d.join("a.owner"), "a\n").unwrap();
     assert!(preview(&r)["preview_token"].is_null());
     fs::write(d.join("a.owner"), "a").unwrap();

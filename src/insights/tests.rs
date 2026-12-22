@@ -8,6 +8,7 @@ use crate::diff::{Change, Status};
 
 mod caveats;
 mod files;
+mod maki;
 mod render;
 
 const ROOT: &str = r"C:\work\repo";

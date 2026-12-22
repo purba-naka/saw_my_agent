@@ -2,7 +2,7 @@
 
 use super::files::{FileIndex, FileUse, Place};
 use super::{Observation, ObservationKind, one_line};
-use crate::activity::{Session, Source};
+use crate::activity::{Session, Source, hidden_calls};
 use crate::snapshot::sensitive;
 
 const MANIFESTS: [&str; 10] = [
@@ -41,6 +41,12 @@ pub(super) fn changed_without_edit(
         Some("the log reached its size limit")
     } else if session.shared_guard {
         Some("another session ran under the same guard")
+    } else if session
+        .entries
+        .iter()
+        .any(|e| hidden_calls(&e.tool, &e.input) > 0)
+    {
+        Some("subagents and scripts do not report the calls they make")
     } else if linked_worktrees && index.unplaced {
         Some("some calls may belong to another worktree")
     } else {
@@ -112,6 +118,8 @@ fn calls_outside(index: &FileIndex, place: Place, wording: &str) -> Vec<Observat
         .collect();
     let mut calls: Vec<usize> = files.iter().flat_map(|f| f.calls()).collect();
     calls.sort_unstable();
+    // One batch may name several of the files.
+    calls.dedup();
     let text = match files.as_slice() {
         [] => return Vec::new(),
         [file] => format!(

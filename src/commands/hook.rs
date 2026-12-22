@@ -1,5 +1,6 @@
-//! `hook`: install, inspect and serve the Claude Code hook.
+//! `hook`: install, inspect and serve the Claude Code hook, and serve Maki's.
 
+use std::io::Read;
 use std::path::Path;
 
 use super::print_json;
@@ -20,6 +21,8 @@ pub(super) fn hook(
     apply: bool,
     print_config: bool,
     status: bool,
+    maki: bool,
+    payload_file: Option<&Path>,
 ) -> Result<i32> {
     if apply && !(uninstall || global && install) {
         return Err(crate::error::Error::Usage(
@@ -39,7 +42,9 @@ pub(super) fn hook(
             report.local == "invalid" || report.global == "invalid",
         ));
     }
-    if print_config {
+    if print_config && maki {
+        print!("{}", crate::activity::maki_plugin(global));
+    } else if print_config {
         println!(
             "{}",
             serde_json::to_string_pretty(&crate::activity::hook_config(global))?
@@ -87,17 +92,34 @@ pub(super) fn hook(
             }
         }
     } else {
-        // Called by Claude Code after every tool call: stay silent and never
-        // block or fail the agent. Keep a capped payload, but read to the end:
-        // closing stdin early would hand the writing agent a broken pipe.
-        use std::io::Read;
-        let mut payload = Vec::new();
-        let mut stdin = std::io::stdin().lock();
-        let _ = (&mut stdin)
-            .take(MAX_HOOK_PAYLOAD_BYTES)
-            .read_to_end(&mut payload);
-        let _ = std::io::copy(&mut stdin, &mut std::io::sink());
-        let _ = crate::activity::record_scoped_hook(&payload, start, global);
+        // Called by the agent for every tool call: stay silent and never block
+        // or fail it.
+        let payload = match payload_file {
+            Some(path) => read_payload_file(path),
+            None => read_stdin(),
+        };
+        let _ = crate::activity::record_scoped_hook(&payload, start, global, maki);
     }
     Ok(0)
+}
+
+/// Keeps a capped payload, but reads to the end: closing stdin early would hand
+/// the writing agent a broken pipe.
+fn read_stdin() -> Vec<u8> {
+    let mut payload = Vec::new();
+    let mut stdin = std::io::stdin().lock();
+    let _ = (&mut stdin)
+        .take(MAX_HOOK_PAYLOAD_BYTES)
+        .read_to_end(&mut payload);
+    let _ = std::io::copy(&mut stdin, &mut std::io::sink());
+    payload
+}
+
+/// Empty, which records nothing, when the file cannot be read.
+fn read_payload_file(path: &Path) -> Vec<u8> {
+    let mut payload = Vec::new();
+    if let Ok(file) = std::fs::File::open(path) {
+        let _ = file.take(MAX_HOOK_PAYLOAD_BYTES).read_to_end(&mut payload);
+    }
+    payload
 }

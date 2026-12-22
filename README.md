@@ -6,7 +6,7 @@
 
 **See what your coding agent did, review what changed, and undo it.**
 
-`saw-my-agent` is a local, Git-only CLI that sits around agents such as [Claude Code](https://code.claude.com/docs). No server, no database, no account.
+`saw-my-agent` is a local, Git-only CLI that sits around agents such as [Claude Code](https://code.claude.com/docs) and [Maki](https://maki.sh/docs/). No server, no database, no account.
 
 ![saw-my-agent activity: a session with its changed files, an inline diff and the tool calls, with subagent calls nested under the Agent call](docs/assets/activity.png)
 
@@ -19,7 +19,7 @@
 | Undo what an agent did, untracked files included | `guard` + `restore` |
 | Try several models on one task and keep the best | `race`, `compare`, `adopt` |
 
-> **Status: experimental (0.4.1).** Tested on Windows and Linux; macOS is unverified. It is not a backup or a sandbox, so keep normal backups.
+> **Status: experimental (0.5.0).** Tested on Windows and Linux; macOS is unverified. It is not a backup or a sandbox, so keep normal backups.
 
 ## Install
 
@@ -43,7 +43,9 @@ saw-my-agent restore <id>            # preview the undo
 saw-my-agent restore <id> --apply    # takes a safety snapshot, then restores
 ```
 
-`guard` prints the snapshot `<id>` when it finishes. It works with any command, for example `guard -- codex`; without the Claude hook the session shows file changes but no tool calls. Inside Claude, interrupt with Esc: Ctrl-C also ends the guard session (the before snapshot still covers you).
+**Using Maki?** `saw-my-agent hook --print-config --maki` prints a small plugin; its first lines say where to save it. Then use `guard -- maki`.
+
+`guard` prints the snapshot `<id>` when it finishes. It works with any command, for example `guard -- codex`; without a hook the session shows file changes but no tool calls. Inside Claude, interrupt with Esc: Ctrl-C also ends the guard session (the before snapshot still covers you).
 
 ## The activity browser
 
@@ -62,6 +64,20 @@ saw-my-agent restore <id> --apply    # takes a safety snapshot, then restores
 - Subagent calls nest under the `Agent` call that launched them. When that link is unknown they stay flat, marked `↳`.
 - Plain text and JSON: `activity --text [--expand]`, add `--changes` for files and patches, or use `--json`.
 
+## Supported agents
+
+| | Claude Code | Maki | Any other command |
+|---|---|---|---|
+| File changes and undo (`guard`) | yes | yes | yes |
+| Live tool calls (`activity`) | hook | plugin | no |
+| Calls made by subagents | yes | in `race` only | no |
+| `race` | yes | yes | no |
+| `race --permission-mode` | yes | no, uses its `permissions.toml` | – |
+| Tokens and subagents in `compare` | yes | yes | – |
+| Cost in `compare` | when reported | unknown if the model has no price | – |
+
+Observed with Claude Code 2.1.353 and Maki 0.7.4 on Windows. Maki does not report the calls inside its scripts (`code_execution`), and a background command is recorded only as started; sessions with subagents or scripts say so.
+
 ## Race models on one task
 
 ```sh
@@ -75,7 +91,7 @@ saw-my-agent adopt <run_id>/1     # creates branch saw/<run_id>-1, not checked o
 saw-my-agent clean --apply        # remove finished worktrees (without --apply: preview)
 ```
 
-Each attempt runs in its own Git worktree from the same starting state, one after another. Review the diff before adopting: an agent can also edit the tests that `--check` runs. Agents: `claude[:model]`, `maki[:model]` (permission modes untested).
+Each attempt runs in its own Git worktree from the same starting state, one after another. Review the diff before adopting: an agent can also edit the tests that `--check` runs. Agents: `claude[:model]`, `maki[:model]`.
 
 <details>
 <summary><b>Which <code>--permission-mode</code> do I need?</b></summary>
@@ -101,6 +117,7 @@ Logs stay local in `.git/saw/`, but **can contain secrets**.
 - Limit it with `SAW_RECORDING_MODE` or one word in `.git/saw/recording-mode`: `off`, `metadata` (no input or error), `preview` (2 KiB), `full`. The stricter setting wins.
 - `hook --install` edits `.claude/settings.local.json`, keeping your other settings. `hook --status` checks it and `hook --uninstall --apply` removes it.
 - `hook --install --global --apply` covers all your repositories, recording **metadata only**. A repository with its own hook keeps its own setting.
+- The Maki plugin records the same fields except error text, for the repository Maki was started in. Print it with `--global` for all repositories, metadata only.
 - `activity --storage` shows log sizes; `activity --prune-days 30` previews moving old sessions to quarantine (no disk space is freed).
 - Snapshots are Git objects under `refs/saw/`, so untracked secrets and large files end up in local Git storage.
 
@@ -118,7 +135,7 @@ Logs stay local in `.git/saw/`, but **can contain secrets**.
 | `init`, `doctor [--fix]` | Set up state; check Git, snapshots and interrupted runs |
 | `guard [--timeout s] -- <cmd...>` | Snapshot, run, snapshot, summarise |
 | `activity [session]` | Browse calls and changes (`--text`, `--expand`, `--changes`, `--insights`) |
-| `hook` | `--install`, `--uninstall`, `--status`, `--print-config`, `--global`, `--apply` |
+| `hook` | `--install`, `--uninstall`, `--status`, `--print-config`, `--maki`, `--global`, `--apply` |
 | `show [id]`, `diff <a> [b]`, `log [--runs]` | Inspect snapshots and runs |
 | `snapshot [-m msg]` | Take a snapshot by hand |
 | `restore <id>`, `recover` | Return to a snapshot; roll back a partial restore |

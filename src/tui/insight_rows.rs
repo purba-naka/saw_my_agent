@@ -360,8 +360,9 @@ fn evidence_lines(o: &Observation, entries: &[Entry], width: usize) -> Vec<Line<
         out.push(evidence_line(&text, gray, width));
     }
     more(&mut out, o.calls.len(), "calls");
-    // Calls show their own path; list paths only when no call names them.
-    if o.calls.is_empty() {
+    // Calls show their own path; list paths only when a call does not.
+    let unnamed = |&i: &usize| entries.get(i).is_some_and(|e| e.tool == "batch");
+    if o.calls.is_empty() || o.calls.iter().any(unnamed) {
         for path in o.paths.iter().take(EVIDENCE) {
             out.push(evidence_line(&one_line(path), gray, width));
         }

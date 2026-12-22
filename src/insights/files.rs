@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::FileStat;
-use crate::activity::{Entry, Session, Source};
+use crate::activity::{Session, Source, canonical, file_calls};
 use crate::changes::ChangeSet;
 
 /// Where a path is, seen from the session that named it.
@@ -36,6 +36,8 @@ impl FileUse {
     pub fn calls(&self) -> Vec<usize> {
         let mut calls = [self.read_calls.as_slice(), &self.edit_calls].concat();
         calls.sort_unstable();
+        // One batch may name a file more than once.
+        calls.dedup();
         calls
     }
 }
@@ -84,19 +86,10 @@ impl FileIndex {
     }
 }
 
-fn is_file_tool(tool: &str) -> bool {
-    matches!(
-        tool,
-        "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit"
-    )
-}
-
-/// Truncated inputs may still carry the path; older ones do not.
-fn recorded_path(e: &Entry) -> Option<&str> {
-    ["file_path", "notebook_path"]
-        .iter()
-        .find_map(|key| e.input.get(*key)?.as_str())
-        .filter(|path| !path.is_empty())
+/// Maki accepts `~/`; everything else is compared as recorded.
+fn expand_home(raw: &str) -> Option<String> {
+    let rest = raw.strip_prefix("~/").or_else(|| raw.strip_prefix(r"~\"))?;
+    Some(format!("{}/{rest}", std::env::home_dir()?.display()))
 }
 
 /// A checkout as written and with links resolved.
@@ -159,31 +152,32 @@ pub(super) fn index(session: &Session, changes: &[ChangeSet], root: &Path) -> Fi
         index.entry(path, place).changed = Some(change.letter());
     }
     for (i, e) in session.entries.iter().enumerate() {
-        if !is_file_tool(&e.tool) {
-            continue;
-        }
-        let Some(raw) = recorded_path(e) else {
-            index.without_path += 1;
-            continue;
-        };
-        let joined = e
-            .cwd
-            .as_ref()
-            .filter(|_| Parts::of(raw).prefix.is_empty())
-            .map(|cwd| format!("{cwd}/{raw}"));
-        let raw = joined.as_deref().unwrap_or(raw);
-        let checkout = e.root.as_deref().unwrap_or(&here);
-        let (path, place) = roots
-            .entry(checkout)
-            .or_insert_with(|| Root::of(checkout))
-            .place(raw, worktree.as_deref());
-        index.unplaced |=
-            place == Place::Outside && e.root.is_none() && session.source == Source::Hook;
-        let file = index.entry(path, place);
-        if e.tool == "Read" {
-            file.read_calls.push(i);
-        } else {
-            file.edit_calls.push(i);
+        for (tool, path) in file_calls(&e.tool, &e.input) {
+            let Some(raw) = path else {
+                index.without_path += 1;
+                continue;
+            };
+            let absolute = expand_home(raw).or_else(|| {
+                let cwd = e.cwd.as_ref()?;
+                Parts::of(raw)
+                    .prefix
+                    .is_empty()
+                    .then(|| format!("{cwd}/{raw}"))
+            });
+            let raw = absolute.as_deref().unwrap_or(raw);
+            let checkout = e.root.as_deref().unwrap_or(&here);
+            let (path, place) = roots
+                .entry(checkout)
+                .or_insert_with(|| Root::of(checkout))
+                .place(raw, worktree.as_deref());
+            index.unplaced |=
+                place == Place::Outside && e.root.is_none() && session.source == Source::Hook;
+            let file = index.entry(path, place);
+            if canonical(tool) == "Read" {
+                file.read_calls.push(i);
+            } else {
+                file.edit_calls.push(i);
+            }
         }
     }
     index
