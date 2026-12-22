@@ -1,10 +1,29 @@
 //! Live reload: swaps in new sessions while keeping selection and open rows.
 
+use std::collections::HashMap;
+
 use crate::activity::{Session, Source};
 use crate::changes::{self, ChangeSet};
 use crate::error::Result;
 
 use super::{App, Row, RowKind};
+
+/// The selected change, file or patch row, by label so it can be found again
+/// after sessions move in the list.
+struct ChangeAnchor {
+    kind: RowKind,
+    label: String,
+    set: usize,
+    file: usize,
+    /// How far into a patch the selection was.
+    patch_offset: usize,
+}
+
+/// Selected session or call row, as `(kind, session, entry)` in new indices.
+type CallAnchor = (RowKind, usize, usize);
+
+/// Session label to index in the new list.
+type Positions<'a> = HashMap<&'a String, usize>;
 
 impl App {
     pub(super) fn refresh(&mut self, next: Result<Vec<Session>>) {
@@ -19,126 +38,154 @@ impl App {
         }
         let rows = self.rows();
         let selected = rows.get(self.selected);
-        let is_change =
-            |r: &Row| matches!(r.kind, RowKind::Changes | RowKind::File | RowKind::Patch);
-        let change_anchor = selected
-            .filter(|r| is_change(r))
-            .map(|r| (r.kind, self.label(r.session), r.set, r.file));
         // How far into a detail block or a patch the selection was, so it
         // stays on the same line instead of jumping to the first one.
         let before = &rows[..self.selected.min(rows.len())];
-        let detail_offset = before
-            .iter()
-            .rev()
-            .take_while(|r| r.kind == RowKind::Detail)
-            .count();
-        let patch_offset = selected
-            .filter(|r| r.kind == RowKind::Patch)
-            .map_or(0, |sel| {
-                before
-                    .iter()
-                    .rev()
-                    .take_while(|r| {
-                        r.kind == RowKind::Patch
-                            && r.session == sel.session
-                            && r.set == sel.set
-                            && r.file == sel.file
-                    })
-                    .count()
-            });
-        let positions: std::collections::HashMap<_, _> = next
+        let detail_offset = detail_offset(before);
+        let change_anchor = selected.and_then(|r| self.change_anchor(r, before));
+        let positions = next
             .iter()
             .enumerate()
             .map(|(i, s)| (&s.label, i))
             .collect();
-        let remap = |i: usize| positions.get(&self.sessions[i].label).copied();
-        let remap_entry = |i: usize, j: usize| {
-            let new_i = remap(i)?;
-            let old = self.sessions[i].entries.get(j)?;
-            let entries = &next[new_i].entries;
-            let new_j = if let Some(id) = &old.call_id {
-                entries.iter().position(|e| {
-                    e.call_id.as_ref() == Some(id)
-                        && e.agent_id == old.agent_id
-                        && e.guard_id == old.guard_id
-                })?
+        self.remap_open_rows(&next, &positions);
+        let anchor = selected.and_then(|r| self.call_anchor(r, &next, &positions));
+        self.sessions = next;
+        // `rows()` above ran on the old sessions and may have cached their
+        // sets again.
+        self.forget_recached_sets(&dropped);
+        self.restore_call_selection(anchor, detail_offset);
+        if let Some(anchor) = change_anchor {
+            self.restore_change_selection(anchor);
+        }
+    }
+
+    fn change_anchor(&self, selected: &Row, before: &[Row]) -> Option<ChangeAnchor> {
+        is_change(selected).then(|| ChangeAnchor {
+            kind: selected.kind,
+            label: self.label(selected.session),
+            set: selected.set,
+            file: selected.file,
+            patch_offset: patch_offset(selected, before),
+        })
+    }
+
+    /// Where the old session `i` is in `next`.
+    fn remap_session(&self, positions: &Positions, i: usize) -> Option<usize> {
+        positions.get(&self.sessions[i].label).copied()
+    }
+
+    /// Where the old call `j` of the old session `i` is in `next`.
+    fn remap_entry(
+        &self,
+        next: &[Session],
+        positions: &Positions,
+        i: usize,
+        j: usize,
+    ) -> Option<(usize, usize)> {
+        let new_i = self.remap_session(positions, i)?;
+        let old = self.sessions[i].entries.get(j)?;
+        let entries = &next[new_i].entries;
+        let new_j = if let Some(id) = &old.call_id {
+            entries.iter().position(|e| {
+                e.call_id.as_ref() == Some(id)
+                    && e.agent_id == old.agent_id
+                    && e.guard_id == old.guard_id
+            })?
+        } else {
+            // Legacy rows have no ID; prefer their original slot for identical records.
+            if entries.get(j) == Some(old) {
+                j
             } else {
-                // Legacy rows have no ID; prefer their original slot for identical records.
-                if entries.get(j) == Some(old) {
-                    j
-                } else {
-                    entries.iter().position(|e| e == old)?
-                }
-            };
-            Some((new_i, new_j))
+                entries.iter().position(|e| e == old)?
+            }
         };
+        Some((new_i, new_j))
+    }
+
+    /// Moves the opened sessions and calls to their new indices and opens
+    /// sessions that are new.
+    fn remap_open_rows(&mut self, next: &[Session], positions: &Positions) {
         self.open_sessions = self
             .open_sessions
             .iter()
-            .filter_map(|&i| remap(i))
+            .filter_map(|&i| self.remap_session(positions, i))
             .collect();
         self.open_entries = self
             .open_entries
             .iter()
-            .filter_map(|&(i, j)| remap_entry(i, j))
+            .filter_map(|&(i, j)| self.remap_entry(next, positions, i, j))
             .collect();
         for (i, s) in next.iter().enumerate() {
             if !self.sessions.iter().any(|old| old.label == s.label) {
                 self.open_sessions.insert(i);
             }
         }
-        // Change rows carry `entry: 0` even in sessions without calls; they
-        // are found again through `change_anchor`, with the session as fallback.
-        let anchor = selected.and_then(|r| {
-            if r.kind != RowKind::Session
-                && !is_change(r)
-                && let Some((i, j)) = remap_entry(r.session, r.entry)
-            {
-                return Some((r.kind, i, j));
-            }
-            Some((RowKind::Session, remap(r.session)?, 0))
-        });
-        self.sessions = next;
-        // `rows()` above ran on the old sessions and may have cached their
-        // sets again.
-        if !dropped.is_empty() {
-            let mut cache = self.change_cache.borrow_mut();
-            for label in &dropped {
-                cache.remove(label);
-            }
-            *self.snapshots.borrow_mut() = None;
+    }
+
+    /// Change rows carry `entry: 0` even in sessions without calls; they are
+    /// found again through `ChangeAnchor`, with the session as fallback.
+    fn call_anchor(
+        &self,
+        selected: &Row,
+        next: &[Session],
+        positions: &Positions,
+    ) -> Option<CallAnchor> {
+        if selected.kind != RowKind::Session
+            && !is_change(selected)
+            && let Some((i, j)) =
+                self.remap_entry(next, positions, selected.session, selected.entry)
+        {
+            return Some((selected.kind, i, j));
         }
-        if let Some((kind, i, j)) = anchor {
-            self.select_key(kind, i, j);
-            if kind == RowKind::Detail {
-                let rows = self.rows();
-                let target = self.selected + detail_offset;
-                if rows
-                    .get(target)
-                    .is_some_and(|r| r.kind == kind && r.session == i && r.entry == j)
-                {
-                    self.selected = target;
-                }
-            }
-        } else {
+        let i = self.remap_session(positions, selected.session)?;
+        Some((RowKind::Session, i, 0))
+    }
+
+    fn forget_recached_sets(&self, dropped: &[String]) {
+        if dropped.is_empty() {
+            return;
+        }
+        let mut cache = self.change_cache.borrow_mut();
+        for label in dropped {
+            cache.remove(label);
+        }
+        *self.snapshots.borrow_mut() = None;
+    }
+
+    fn restore_call_selection(&mut self, anchor: Option<CallAnchor>, detail_offset: usize) {
+        let Some((kind, i, j)) = anchor else {
             self.clamp();
-        }
-        if let Some((kind, label, set, file)) = change_anchor {
+            return;
+        };
+        self.select_key(kind, i, j);
+        if kind == RowKind::Detail {
             let rows = self.rows();
-            let same = |x: &Row| {
-                x.kind == kind
-                    && self.sessions[x.session].label == label
-                    && x.set == set
-                    && (kind == RowKind::Changes || x.file == file)
-            };
-            if let Some(i) = rows.iter().position(same) {
-                let target = i + patch_offset;
-                self.selected = if rows.get(target).is_some_and(same) {
-                    target
-                } else {
-                    i
-                };
+            let target = self.selected + detail_offset;
+            if rows
+                .get(target)
+                .is_some_and(|r| r.kind == kind && r.session == i && r.entry == j)
+            {
+                self.selected = target;
             }
+        }
+    }
+
+    fn restore_change_selection(&mut self, anchor: ChangeAnchor) {
+        let rows = self.rows();
+        let same = |x: &Row| {
+            x.kind == anchor.kind
+                && self.sessions[x.session].label == anchor.label
+                && x.set == anchor.set
+                && (anchor.kind == RowKind::Changes || x.file == anchor.file)
+        };
+        if let Some(i) = rows.iter().position(same) {
+            let target = i + anchor.patch_offset;
+            self.selected = if rows.get(target).is_some_and(same) {
+                target
+            } else {
+                i
+            };
         }
     }
 
@@ -176,4 +223,34 @@ impl App {
         *self.snapshots.borrow_mut() = None;
         dropped
     }
+}
+
+fn is_change(r: &Row) -> bool {
+    matches!(r.kind, RowKind::Changes | RowKind::File | RowKind::Patch)
+}
+
+/// Detail lines directly above the selection.
+fn detail_offset(before: &[Row]) -> usize {
+    before
+        .iter()
+        .rev()
+        .take_while(|r| r.kind == RowKind::Detail)
+        .count()
+}
+
+/// Lines of the same patch above the selection; 0 outside a patch.
+fn patch_offset(selected: &Row, before: &[Row]) -> usize {
+    if selected.kind != RowKind::Patch {
+        return 0;
+    }
+    before
+        .iter()
+        .rev()
+        .take_while(|r| {
+            r.kind == RowKind::Patch
+                && r.session == selected.session
+                && r.set == selected.set
+                && r.file == selected.file
+        })
+        .count()
 }

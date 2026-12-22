@@ -4,6 +4,22 @@ use std::collections::HashMap;
 
 use super::model::{Entry, is_mcp};
 use super::sessions::Session;
+use crate::error::sanitize_diagnostic;
+use crate::style::{self, paint};
+
+// Output limits passed to `sanitize_diagnostic`.
+const MAX_DESCRIPTION_CHARS: usize = 300;
+const MAX_NAME_CHARS: usize = 400;
+const MAX_KIND_CHARS: usize = 128;
+const MAX_DETAIL_CHARS: usize = 2000;
+const MAX_SHORT_ID_OUTPUT: usize = 64;
+
+/// Tools listed in a session's header.
+const TOP_TOOLS: usize = 5;
+/// Characters of a launched subagent's ID that are shown.
+const SHORT_ID_CHARS: usize = 8;
+/// Where `HH:MM:SS` sits in `timefmt::utc` output.
+const TIME_OF_DAY: std::ops::Range<usize> = 11..19;
 
 /// Tool names with counts, most used first (ties by name).
 pub fn summary(entries: &[Entry]) -> Vec<(String, usize)> {
@@ -40,7 +56,7 @@ pub fn describe(e: &Entry) -> String {
     }
     .unwrap_or_else(|| i.to_string());
     let one_line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    crate::error::sanitize_diagnostic(&one_line, 300)
+    sanitize_diagnostic(&one_line, MAX_DESCRIPTION_CHARS)
 }
 
 /// `850ms`, `3.5s`, `2m12s`: one format for the browser and the text outline.
@@ -55,106 +71,127 @@ pub fn format_duration(ms: u64) -> String {
 /// Plain or coloured outline of the sessions for non-interactive use.
 /// `expand` adds the full input of every call.
 pub fn render_text(sessions: &[Session], expand: bool, colour: bool) -> String {
-    use crate::style::{self, paint};
     let mut out = String::new();
     for s in sessions {
-        let failed = s.entries.iter().filter(|e| e.ok == Some(false)).count();
-        let top: Vec<String> = summary(&s.entries)
-            .into_iter()
-            .take(5)
-            .map(|(t, n)| format!("{}\u{d7}{n}", crate::error::sanitize_diagnostic(&t, 400)))
-            .collect();
-        let when = if s.started_ms == 0 {
-            "unknown time".to_string()
-        } else {
-            crate::timefmt::utc(s.started_ms / 1000)
-        };
-        let failed_note = if failed > 0 {
-            paint(colour, style::RED, &format!("  {failed} failed"))
-        } else {
-            String::new()
-        };
-        let unreadable = if s.unreadable_lines > 0 {
-            format!("  ({} unreadable line(s))", s.unreadable_lines)
-        } else {
-            String::new()
-        };
-        out.push_str(&format!(
-            "{}  {}  {} call(s)  {}{}{}\n",
-            paint(
-                colour,
-                style::BOLD,
-                &crate::error::sanitize_diagnostic(&s.label, 400)
-            ),
-            when,
-            s.entries.len(),
-            top.join(" "),
-            failed_note,
-            unreadable,
-        ));
+        out.push_str(&session_header(s, colour));
         for e in &s.entries {
-            let (mark, color) = match e.state.as_deref() {
-                Some("running") => ("RUNNING", style::YELLOW),
-                Some("interrupted") => ("INTERRUPTED", style::RED),
-                Some("conflict") => ("CONFLICT", style::YELLOW),
-                _ => match e.ok {
-                    Some(true) => ("\u{2713}", style::GREEN),
-                    Some(false) => ("\u{2717}", style::RED),
-                    None => ("?", style::YELLOW),
-                },
-            };
-            let time = crate::timefmt::utc(e.ts_ms / 1000);
-            let time = time.get(11..19).unwrap_or("--:--:--");
-            let shown_tool = crate::error::sanitize_diagnostic(&e.tool, 400);
-            let tool = if is_mcp(&e.tool) {
-                paint(colour, style::CYAN, &shown_tool)
-            } else {
-                shown_tool
-            };
-            let kind = e.agent_type.as_deref().map_or(String::new(), |k| {
-                format!(" [{}]", crate::error::sanitize_diagnostic(k, 128))
-            });
-            let launched = e.launched_agent.as_deref().map_or(String::new(), |id| {
-                // By chars: a byte slice could split a multi-byte character.
-                let short: String = id.chars().take(8).collect();
-                format!(
-                    "  \u{2192} subagent {}{}",
-                    crate::error::sanitize_diagnostic(&short, 64),
-                    if e.launch.as_deref() == Some("async_launched") {
-                        " (background)"
-                    } else {
-                        ""
-                    }
-                )
-            });
-            out.push_str(&format!(
-                "  {} {} {}{}{}  {}{}{}\n",
-                paint(colour, style::DIM, time),
-                paint(colour, color, mark),
-                if e.subagent { "\u{21b3} " } else { "" },
-                tool,
-                kind,
-                describe(e),
-                launched,
-                e.duration_ms
-                    .map_or(String::new(), |d| format!("  {}", format_duration(d))),
-            ));
+            out.push_str(&call_line(e, colour));
             if expand {
-                if let Some(err) = &e.error {
-                    out.push_str(&format!(
-                        "      error: {}\n",
-                        crate::error::sanitize_diagnostic(err, 2000)
-                    ));
-                }
-                let pretty = serde_json::to_string_pretty(&e.input).unwrap_or_default();
-                for line in pretty.lines() {
-                    out.push_str(&format!(
-                        "      {}\n",
-                        crate::error::sanitize_diagnostic(line, 2000)
-                    ));
-                }
+                push_details(&mut out, e);
             }
         }
     }
     out
+}
+
+fn session_header(s: &Session, colour: bool) -> String {
+    let failed = s.entries.iter().filter(|e| e.ok == Some(false)).count();
+    let top: Vec<String> = summary(&s.entries)
+        .into_iter()
+        .take(TOP_TOOLS)
+        .map(|(t, n)| format!("{}\u{d7}{n}", sanitize_diagnostic(&t, MAX_NAME_CHARS)))
+        .collect();
+    let when = if s.started_ms == 0 {
+        "unknown time".to_string()
+    } else {
+        crate::timefmt::utc(s.started_ms / 1000)
+    };
+    let failed_note = if failed > 0 {
+        paint(colour, style::RED, &format!("  {failed} failed"))
+    } else {
+        String::new()
+    };
+    let unreadable = if s.unreadable_lines > 0 {
+        format!("  ({} unreadable line(s))", s.unreadable_lines)
+    } else {
+        String::new()
+    };
+    format!(
+        "{}  {}  {} call(s)  {}{}{}\n",
+        paint(
+            colour,
+            style::BOLD,
+            &sanitize_diagnostic(&s.label, MAX_NAME_CHARS)
+        ),
+        when,
+        s.entries.len(),
+        top.join(" "),
+        failed_note,
+        unreadable,
+    )
+}
+
+/// The outcome mark and its colour.
+fn outcome_mark(e: &Entry) -> (&'static str, &'static str) {
+    match e.state.as_deref() {
+        Some("running") => ("RUNNING", style::YELLOW),
+        Some("interrupted") => ("INTERRUPTED", style::RED),
+        Some("conflict") => ("CONFLICT", style::YELLOW),
+        _ => match e.ok {
+            Some(true) => ("\u{2713}", style::GREEN),
+            Some(false) => ("\u{2717}", style::RED),
+            None => ("?", style::YELLOW),
+        },
+    }
+}
+
+/// Names the subagent an Agent call launched; empty for other calls.
+fn launched_note(e: &Entry) -> String {
+    e.launched_agent.as_deref().map_or(String::new(), |id| {
+        // By chars: a byte slice could split a multi-byte character.
+        let short: String = id.chars().take(SHORT_ID_CHARS).collect();
+        format!(
+            "  \u{2192} subagent {}{}",
+            sanitize_diagnostic(&short, MAX_SHORT_ID_OUTPUT),
+            if e.launch.as_deref() == Some("async_launched") {
+                " (background)"
+            } else {
+                ""
+            }
+        )
+    })
+}
+
+fn call_line(e: &Entry, colour: bool) -> String {
+    let (mark, color) = outcome_mark(e);
+    let time = crate::timefmt::utc(e.ts_ms / 1000);
+    let time = time.get(TIME_OF_DAY).unwrap_or("--:--:--");
+    let shown_tool = sanitize_diagnostic(&e.tool, MAX_NAME_CHARS);
+    let tool = if is_mcp(&e.tool) {
+        paint(colour, style::CYAN, &shown_tool)
+    } else {
+        shown_tool
+    };
+    let kind = e.agent_type.as_deref().map_or(String::new(), |k| {
+        format!(" [{}]", sanitize_diagnostic(k, MAX_KIND_CHARS))
+    });
+    format!(
+        "  {} {} {}{}{}  {}{}{}\n",
+        paint(colour, style::DIM, time),
+        paint(colour, color, mark),
+        if e.subagent { "\u{21b3} " } else { "" },
+        tool,
+        kind,
+        describe(e),
+        launched_note(e),
+        e.duration_ms
+            .map_or(String::new(), |d| format!("  {}", format_duration(d))),
+    )
+}
+
+/// The lines `expand` adds under a call: its error and full input.
+fn push_details(out: &mut String, e: &Entry) {
+    if let Some(err) = &e.error {
+        out.push_str(&format!(
+            "      error: {}\n",
+            sanitize_diagnostic(err, MAX_DETAIL_CHARS)
+        ));
+    }
+    let pretty = serde_json::to_string_pretty(&e.input).unwrap_or_default();
+    for line in pretty.lines() {
+        out.push_str(&format!(
+            "      {}\n",
+            sanitize_diagnostic(line, MAX_DETAIL_CHARS)
+        ));
+    }
 }

@@ -1,4 +1,4 @@
-use crate::{Error, Result, runner::Metrics};
+use crate::{Error, Result, process::Outcome, runner::Metrics};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
 
@@ -66,17 +66,23 @@ fn created_at_ms(id: &str) -> Option<u64> {
     id.strip_prefix('r')?
         .parse::<u128>()
         .ok()
-        .map(|n| (n / 1_000_000) as u64)
+        .map(|n| (n / NANOS_PER_MS) as u64)
 }
+
+const SCHEMA_VERSION: u32 = 1;
+const SHA1_HEX_LEN: usize = 40;
+const SHA256_HEX_LEN: usize = 64;
+const MS_PER_SEC: u64 = 1000;
+const NANOS_PER_MS: u128 = 1_000_000;
 
 /// Largest `run.json` read; real records are a few KiB.
 const MAX_RUN_RECORD: u64 = 1024 * 1024;
 
 impl Run {
     fn valid_for(&self, id: &str) -> bool {
-        self.schema_version == 1
+        self.schema_version == SCHEMA_VERSION
             && self.id == id
-            && matches!(self.base.len(), 40 | 64)
+            && matches!(self.base.len(), SHA1_HEX_LEN | SHA256_HEX_LEN)
             && self.base.bytes().all(|b| b.is_ascii_hexdigit())
     }
 
@@ -88,9 +94,9 @@ impl Run {
 
     pub fn exit_code(&self) -> i32 {
         if crate::process::cancelled() || self.attempts.iter().any(|a| a.status == "interrupted") {
-            130
+            Outcome::Cancelled.code()
         } else if self.attempts.iter().any(|a| a.status == "timed_out") {
-            124
+            Outcome::TimedOut.code()
         } else {
             i32::from(self.failed())
         }

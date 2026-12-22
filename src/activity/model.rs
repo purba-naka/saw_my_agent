@@ -10,6 +10,13 @@ use super::reader::check_path;
 use super::{MAX_INPUT_BYTES, PREVIEW_BYTES};
 use crate::store::Repo;
 
+/// A tool name is cut to this many bytes, then sanitized to this many
+/// characters of output (escapes make it longer).
+const MAX_TOOL_NAME_BYTES: usize = 200;
+const MAX_TOOL_NAME_CHARS: usize = 400;
+/// The `recording-mode` file holds one short word.
+const MAX_MODE_BYTES: u64 = 64;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Entry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -58,7 +65,10 @@ pub fn now_ms() -> u64 {
 
 /// Tool names come from the agent; keep them short and printable.
 pub(super) fn clean_tool(name: &str) -> String {
-    crate::error::sanitize_diagnostic(truncate_utf8(name, 200), 400)
+    crate::error::sanitize_diagnostic(
+        truncate_utf8(name, MAX_TOOL_NAME_BYTES),
+        MAX_TOOL_NAME_CHARS,
+    )
 }
 
 pub(super) fn truncate_utf8(s: &str, max: usize) -> &str {
@@ -121,8 +131,8 @@ impl RecordingMode {
         let mode = match fs::File::open(path) {
             Ok(file) => {
                 let mut text = String::new();
-                match file.take(65).read_to_string(&mut text) {
-                    Ok(n) if n <= 64 => Self::parse(&text),
+                match file.take(MAX_MODE_BYTES + 1).read_to_string(&mut text) {
+                    Ok(n) if n as u64 <= MAX_MODE_BYTES => Self::parse(&text),
                     _ => Self::Off,
                 }
             }

@@ -17,6 +17,9 @@ pub fn activity_dir(repo: &Repo) -> PathBuf {
     repo.saw_dir().join("activity")
 }
 
+/// Total log bytes one discovery reads, newest first.
+const DISCOVERY_BUDGET: u64 = 64 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
@@ -88,7 +91,7 @@ pub fn discover_matching(repo: &Repo, filter: Option<&str>) -> Result<Vec<Sessio
         }
     }
     candidates.sort_by_key(|c| std::cmp::Reverse(c.0));
-    let mut remaining = 64 * 1024 * 1024u64;
+    let mut remaining = DISCOVERY_BUDGET;
     let mut loaded = HashSet::new();
     for (_, source, label, path, size) in candidates {
         let log = if size > remaining || size > READ_LIMIT {

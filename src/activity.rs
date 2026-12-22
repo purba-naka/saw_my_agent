@@ -35,6 +35,9 @@ const MAX_PENDING: usize = 10_000;
 const MARKER_RESERVE: u64 = 64 * 1024;
 const READ_LIMIT: u64 = MAX_FILE_BYTES + MARKER_RESERVE;
 
+/// Longest session ID, agent ID or agent kind accepted.
+const MAX_ID_BYTES: usize = 128;
+
 const EVENTS: [&str; 7] = [
     "SessionStart",
     "PreToolUse",
@@ -46,13 +49,15 @@ const EVENTS: [&str; 7] = [
 ];
 
 fn valid_session(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    !s.is_empty()
+        && s.len() <= MAX_ID_BYTES
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 /// Agent kinds may be plugin-scoped (`plugin:reviewer`), so `:` and `.` are allowed.
 fn agent_name(name: &str) -> Option<String> {
     (!name.is_empty()
-        && name.len() <= 128
+        && name.len() <= MAX_ID_BYTES
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.')))
@@ -61,7 +66,7 @@ fn agent_name(name: &str) -> Option<String> {
 
 fn identifier(id: &str) -> Option<String> {
     (!id.is_empty()
-        && id.len() <= 128
+        && id.len() <= MAX_ID_BYTES
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))

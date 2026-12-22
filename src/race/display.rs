@@ -1,6 +1,6 @@
 //! Terminal and plain-text rendering of a run.
 
-use super::Run;
+use super::{MS_PER_SEC, Run};
 
 impl Run {
     pub fn display(&self) {
@@ -88,7 +88,7 @@ impl Run {
                     Cell::plain(a.files.map_or("?".into(), |v| v.to_string())),
                     Cell::plain(format!("{}/{}", q(m.input_tokens), q(m.output_tokens))),
                     Cell::plain(m.cost_usd.map_or("unknown".into(), |v| format!("${v:.4}"))),
-                    Cell::plain(format!("{:.1}s", a.duration_ms as f64 / 1000.0)),
+                    Cell::plain(format!("{:.1}s", a.duration_ms as f64 / MS_PER_SEC as f64)),
                     Cell::plain(notes.join("  ")),
                 ]
             })

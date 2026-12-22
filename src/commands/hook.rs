@@ -7,6 +7,8 @@ use crate::cli::Cli;
 use crate::error::Result;
 use crate::store::Repo;
 
+const MAX_HOOK_PAYLOAD_BYTES: u64 = 8 * 1024 * 1024;
+
 // One parameter per command-line flag of this subcommand.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn hook(
@@ -86,12 +88,14 @@ pub(super) fn hook(
         }
     } else {
         // Called by Claude Code after every tool call: stay silent and never
-        // block or fail the agent. Keep at most 8 MiB, but read to the end:
+        // block or fail the agent. Keep a capped payload, but read to the end:
         // closing stdin early would hand the writing agent a broken pipe.
         use std::io::Read;
         let mut payload = Vec::new();
         let mut stdin = std::io::stdin().lock();
-        let _ = (&mut stdin).take(8 * 1024 * 1024).read_to_end(&mut payload);
+        let _ = (&mut stdin)
+            .take(MAX_HOOK_PAYLOAD_BYTES)
+            .read_to_end(&mut payload);
         let _ = std::io::copy(&mut stdin, &mut std::io::sink());
         let _ = crate::activity::record_scoped_hook(&payload, start, global);
     }

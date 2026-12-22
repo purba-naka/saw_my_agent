@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::Value;
 
 #[test]
 fn result_records_cache_tokens_and_denial_count_only() {

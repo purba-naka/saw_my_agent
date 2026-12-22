@@ -77,133 +77,171 @@ impl App {
 
     pub(super) fn push_changes(&self, si: usize, width: usize, rows: &mut Vec<Row>) {
         let label = &self.sessions[si].label;
-        let row = |kind, set, file, line| Row {
-            kind,
-            session: si,
-            entry: 0,
-            set,
-            file,
-            line,
-        };
-        let cyan = Style::default().fg(Color::LightCyan);
         for (k, set) in self.sets_for(si).iter().enumerate() {
             let open = self.open_sets.contains(&(label.clone(), k));
-            let origin = Span::styled(format!("  {}", clean(&set.origin)), dim());
-            let line = match &set.changes {
-                Some(list) if !list.is_empty() => {
-                    let c = crate::diff::counts(list);
-                    Line::from(vec![
-                        Span::styled(
-                            format!("  {} Changes", if open { "▾" } else { "▸" }),
-                            cyan.add_modifier(Modifier::BOLD),
-                        ),
-                        Span::raw(format!(
-                            "  {} file{}",
-                            list.len(),
-                            if list.len() == 1 { "" } else { "s" }
-                        )),
-                        Span::styled(format!("  +{}", c.added), Style::default().fg(Color::Green)),
-                        Span::styled(
-                            format!(" ~{}", c.modified),
-                            Style::default().fg(Color::Yellow),
-                        ),
-                        Span::styled(
-                            format!(" -{}", c.deleted),
-                            Style::default().fg(Color::LightRed),
-                        ),
-                        origin,
-                    ])
-                }
-                Some(_) => Line::from(vec![
-                    Span::styled("  · Changes", cyan),
-                    Span::raw("  no files changed"),
-                    origin,
-                ]),
-                None => Line::from(vec![
-                    Span::styled("  · Changes", cyan),
-                    Span::styled(
-                        format!("  {}", clean(set.note.as_deref().unwrap_or("not known"))),
-                        Style::default().fg(Color::Yellow),
-                    ),
-                ]),
-            };
-            rows.push(row(RowKind::Changes, k, 0, line));
+            rows.push(change_row(
+                si,
+                RowKind::Changes,
+                k,
+                0,
+                set_header(set, open),
+            ));
             let (true, Some(list)) = (open, &set.changes) else {
                 continue;
             };
             if set.origin.starts_with("guard ") {
-                rows.push(row(
-                    RowKind::Patch,
-                    k,
-                    NOTE_ROW,
-                    Line::from(Span::styled(
-                        "      Whole working tree during the guarded command, not only the agent's edits.",
-                        dim(),
-                    )),
-                ));
+                rows.push(change_row(si, RowKind::Patch, k, NOTE_ROW, guard_note()));
             }
-            for (f, change) in list.iter().enumerate() {
-                let shown = self.open_files.contains(&(label.clone(), k, f));
-                let letter = change.letter();
-                let color = match letter {
-                    'A' => Color::Green,
-                    'D' => Color::LightRed,
-                    _ => Color::Yellow,
-                };
-                rows.push(row(
-                    RowKind::File,
-                    k,
-                    f,
-                    Line::from(vec![
-                        Span::styled(format!("    {} ", if shown { "▾" } else { "▸" }), cyan),
-                        Span::styled(
-                            letter.to_string(),
-                            Style::default().fg(color).add_modifier(Modifier::BOLD),
-                        ),
-                        Span::raw(format!("  {}", clean(&change.path))),
-                    ]),
-                ));
-                if !shown {
-                    continue;
-                }
-                let patch = self.patch_for(set, change);
-                let mut lines = patch.lines();
-                for text in lines.by_ref().take(MAX_PATCH_ROWS) {
-                    let style = match changes::patch_line_color(text) {
-                        Some(crate::style::GREEN) => Style::default().fg(Color::Green),
-                        Some(crate::style::RED) => Style::default().fg(Color::LightRed),
-                        Some(crate::style::CYAN) => Style::default().fg(Color::Cyan),
-                        Some(_) => Style::default().add_modifier(Modifier::BOLD),
-                        None => Style::default().fg(Color::Gray),
-                    };
-                    let shown_text = fit(text, width.saturating_sub(10));
-                    rows.push(row(
-                        RowKind::Patch,
-                        k,
-                        f,
-                        Line::from(vec![
-                            Span::styled("      │ ", Style::default().fg(Color::Cyan)),
-                            Span::styled(shown_text.trim_end().to_owned(), style),
-                        ]),
-                    ));
-                }
-                let rest = lines.count();
-                if rest > 0 {
-                    rows.push(row(
-                        RowKind::Patch,
-                        k,
-                        f,
-                        Line::from(Span::styled(
-                            format!(
-                                "      … {} more lines: saw-my-agent activity \"{}\" --text --changes --expand",
-                                rest,
-                                clean(label)
-                            ),
-                            Style::default().fg(Color::Yellow),
-                        )),
-                    ));
-                }
-            }
+            self.push_files(si, k, set, list, width, rows);
         }
     }
+
+    /// The file rows of one opened change set, each with its patch if shown.
+    fn push_files(
+        &self,
+        si: usize,
+        k: usize,
+        set: &ChangeSet,
+        list: &[Change],
+        width: usize,
+        rows: &mut Vec<Row>,
+    ) {
+        let label = &self.sessions[si].label;
+        for (f, change) in list.iter().enumerate() {
+            let shown = self.open_files.contains(&(label.clone(), k, f));
+            let line = file_line(change, shown);
+            rows.push(change_row(si, RowKind::File, k, f, line));
+            if !shown {
+                continue;
+            }
+            let patch = self.patch_for(set, change);
+            rows.extend(
+                patch_lines(&patch, width, label)
+                    .into_iter()
+                    .map(|line| change_row(si, RowKind::Patch, k, f, line)),
+            );
+        }
+    }
+}
+
+fn change_row(session: usize, kind: RowKind, set: usize, file: usize, line: Line<'static>) -> Row {
+    Row {
+        kind,
+        session,
+        entry: 0,
+        set,
+        file,
+        line,
+    }
+}
+
+fn cyan() -> Style {
+    Style::default().fg(Color::LightCyan)
+}
+
+/// Header of one change set: file counts, or why they are not shown.
+fn set_header(set: &ChangeSet, open: bool) -> Line<'static> {
+    let origin = Span::styled(format!("  {}", clean(&set.origin)), dim());
+    match &set.changes {
+        Some(list) if !list.is_empty() => counts_header(list, open, origin),
+        Some(_) => Line::from(vec![
+            Span::styled("  · Changes", cyan()),
+            Span::raw("  no files changed"),
+            origin,
+        ]),
+        None => Line::from(vec![
+            Span::styled("  · Changes", cyan()),
+            Span::styled(
+                format!("  {}", clean(set.note.as_deref().unwrap_or("not known"))),
+                Style::default().fg(Color::Yellow),
+            ),
+        ]),
+    }
+}
+
+fn counts_header(list: &[Change], open: bool, origin: Span<'static>) -> Line<'static> {
+    let c = crate::diff::counts(list);
+    Line::from(vec![
+        Span::styled(
+            format!("  {} Changes", if open { "▾" } else { "▸" }),
+            cyan().add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(format!(
+            "  {} file{}",
+            list.len(),
+            if list.len() == 1 { "" } else { "s" }
+        )),
+        Span::styled(format!("  +{}", c.added), Style::default().fg(Color::Green)),
+        Span::styled(
+            format!(" ~{}", c.modified),
+            Style::default().fg(Color::Yellow),
+        ),
+        Span::styled(
+            format!(" -{}", c.deleted),
+            Style::default().fg(Color::LightRed),
+        ),
+        origin,
+    ])
+}
+
+fn guard_note() -> Line<'static> {
+    Line::from(Span::styled(
+        "      Whole working tree during the guarded command, not only the agent's edits.",
+        dim(),
+    ))
+}
+
+fn file_line(change: &Change, shown: bool) -> Line<'static> {
+    let letter = change.letter();
+    let color = match letter {
+        'A' => Color::Green,
+        'D' => Color::LightRed,
+        _ => Color::Yellow,
+    };
+    Line::from(vec![
+        Span::styled(format!("    {} ", if shown { "▾" } else { "▸" }), cyan()),
+        Span::styled(
+            letter.to_string(),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(format!("  {}", clean(&change.path))),
+    ])
+}
+
+fn patch_line_style(text: &str) -> Style {
+    match changes::patch_line_color(text) {
+        Some(crate::style::GREEN) => Style::default().fg(Color::Green),
+        Some(crate::style::RED) => Style::default().fg(Color::LightRed),
+        Some(crate::style::CYAN) => Style::default().fg(Color::Cyan),
+        Some(_) => Style::default().add_modifier(Modifier::BOLD),
+        None => Style::default().fg(Color::Gray),
+    }
+}
+
+/// The inline patch, cut at `MAX_PATCH_ROWS` with a hint for the rest.
+fn patch_lines(patch: &str, width: usize, label: &str) -> Vec<Line<'static>> {
+    let mut lines = patch.lines();
+    let mut out: Vec<Line<'static>> = lines
+        .by_ref()
+        .take(MAX_PATCH_ROWS)
+        .map(|text| {
+            let shown_text = fit(text, width.saturating_sub(10));
+            Line::from(vec![
+                Span::styled("      │ ", Style::default().fg(Color::Cyan)),
+                Span::styled(shown_text.trim_end().to_owned(), patch_line_style(text)),
+            ])
+        })
+        .collect();
+    let rest = lines.count();
+    if rest > 0 {
+        out.push(Line::from(Span::styled(
+            format!(
+                "      … {} more lines: saw-my-agent activity \"{}\" --text --changes --expand",
+                rest,
+                clean(label)
+            ),
+            Style::default().fg(Color::Yellow),
+        )));
+    }
+    out
 }

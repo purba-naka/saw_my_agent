@@ -14,6 +14,8 @@ use crate::store::Repo;
 
 pub const HOOK_COMMAND: &str = "saw-my-agent hook";
 const GLOBAL_COMMAND: &str = "saw-my-agent hook --global";
+/// Larger settings files are neither read nor written.
+const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
 
 #[derive(Serialize)]
 pub struct HookStatus {
@@ -217,10 +219,10 @@ pub(super) fn settings_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
         Err(e) => return Err(Error::io("opening Claude settings", e)),
     };
     let mut data = Vec::new();
-    file.take(1024 * 1024 + 1)
+    file.take(MAX_SETTINGS_BYTES + 1)
         .read_to_end(&mut data)
         .map_err(|e| Error::io("reading Claude settings", e))?;
-    if data.len() > 1024 * 1024 {
+    if data.len() as u64 > MAX_SETTINGS_BYTES {
         return Err(settings_error("file exceeds 1 MiB"));
     }
     Ok(Some(data))
@@ -230,7 +232,7 @@ pub(super) fn replace_settings(path: &Path, original: Option<&[u8]>, data: &[u8]
     let dir = path
         .parent()
         .ok_or_else(|| settings_error("missing parent"))?;
-    if data.len() > 1024 * 1024 {
+    if data.len() as u64 > MAX_SETTINGS_BYTES {
         return Err(settings_error("updated file exceeds 1 MiB"));
     }
     fs::create_dir_all(dir).map_err(|e| Error::io("creating Claude directory", e))?;

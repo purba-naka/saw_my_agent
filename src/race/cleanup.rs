@@ -1,6 +1,6 @@
 //! Retention of run records (`clean --runs`).
 
-use super::{Run, created_at_ms, io, valid_run_id};
+use super::{MS_PER_SEC, Run, created_at_ms, io, valid_run_id};
 use crate::{Error, Result, store::Repo};
 use serde::Serialize;
 use std::{
@@ -60,7 +60,7 @@ pub fn clean(repo: &Repo, min_age: Duration, apply: bool) -> Result<RunCleanRepo
         if !entry.file_type().map_err(io)?.is_dir() {
             continue;
         }
-        let age_secs = created_at_ms(&id).map_or(0, |ms| now.saturating_sub(ms) / 1000);
+        let age_secs = created_at_ms(&id).map_or(0, |ms| now.saturating_sub(ms) / MS_PER_SEC);
         let pending = path.join("cleanup.json").try_exists().map_err(io)?;
         let record = if pending { "cleanup.json" } else { "run.json" };
         let readable = fs::read(path.join(record))

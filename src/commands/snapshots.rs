@@ -9,8 +9,9 @@ use crate::cli::Cli;
 use crate::diff;
 use crate::error::{Error, Result};
 use crate::lock::Lock;
+use crate::race::RunSummary;
 use crate::restore;
-use crate::snapshot::{self, short};
+use crate::snapshot::{self, Snapshot, short};
 use crate::store::Repo;
 use crate::style::{self, Cell, Stream};
 use crate::timefmt;
@@ -53,96 +54,101 @@ pub(super) fn snapshot(cli: &Cli, start: &Path, message: &Option<String>) -> Res
 pub(super) fn log(cli: &Cli, start: &Path, limit: usize, runs: bool) -> Result<i32> {
     let repo = Repo::open(start)?;
     if runs {
-        let mut all = crate::race::list(&repo)?;
-        all.truncate(limit);
-        if cli.json {
-            print_json(&all, cli.json_envelope)?;
-        } else if all.is_empty() {
-            println!("no runs yet (try: saw-my-agent race)");
-        } else if style::on(Stream::Out) {
-            let rows: Vec<Vec<Cell>> = all
-                .iter()
-                .map(|r| {
-                    let when = r
-                        .created_at_ms
-                        .map_or("unknown".into(), |ms| timefmt::utc(ms / 1000));
-                    let (state, color) = if !r.readable {
-                        ("UNREADABLE", style::RED)
-                    } else if r.failed {
-                        ("has failures", style::YELLOW)
-                    } else {
-                        ("all completed", style::GREEN)
-                    };
-                    vec![
-                        Cell::plain(&r.id),
-                        Cell::plain(when),
-                        Cell::plain(if r.readable {
-                            r.attempts.to_string()
-                        } else {
-                            "-".into()
-                        }),
-                        Cell::plain(if r.readable {
-                            short(&r.base).to_string()
-                        } else {
-                            "-".into()
-                        }),
-                        Cell::colored(state, color),
-                    ]
-                })
-                .collect();
-            print!(
-                "{}",
-                style::table(
-                    true,
-                    &["RUN", "WHEN (UTC)", "ATTEMPTS", "BASE", "STATE"],
-                    &rows
-                )
-            );
-        } else {
-            for r in &all {
-                let when = r
-                    .created_at_ms
-                    .map_or("unknown".into(), |ms| timefmt::utc(ms / 1000));
-                if r.readable {
-                    println!(
-                        "{}  {}  {} attempt(s)  base {}  {}",
-                        r.id,
-                        when,
-                        r.attempts,
-                        short(&r.base),
-                        if r.failed {
-                            "has failures"
-                        } else {
-                            "all completed"
-                        }
-                    );
-                } else {
-                    println!(
-                        "{}  {}  UNREADABLE (corrupt or unknown run record)",
-                        r.id, when
-                    );
-                }
-            }
-        }
-        return Ok(0);
+        log_runs(cli, &repo, limit)?;
+    } else {
+        log_snapshots(cli, &repo, limit)?;
     }
-    let mut all = snapshot::list(&repo)?;
+    Ok(0)
+}
+
+fn log_runs(cli: &Cli, repo: &Repo, limit: usize) -> Result<()> {
+    let mut all = crate::race::list(repo)?;
+    all.truncate(limit);
+    if cli.json {
+        print_json(&all, cli.json_envelope)?;
+    } else if all.is_empty() {
+        println!("no runs yet (try: saw-my-agent race)");
+    } else if style::on(Stream::Out) {
+        let rows: Vec<Vec<Cell>> = all.iter().map(run_cells).collect();
+        print!(
+            "{}",
+            style::table(
+                true,
+                &["RUN", "WHEN (UTC)", "ATTEMPTS", "BASE", "STATE"],
+                &rows
+            )
+        );
+    } else {
+        for r in &all {
+            println!("{}", run_line(r));
+        }
+    }
+    Ok(())
+}
+
+fn run_when(r: &RunSummary) -> String {
+    r.created_at_ms
+        .map_or("unknown".into(), |ms| timefmt::utc(ms / 1000))
+}
+
+/// One row of the styled run table. Unreadable records show `-` for unknown data.
+fn run_cells(r: &RunSummary) -> Vec<Cell> {
+    let (state, color) = if !r.readable {
+        ("UNREADABLE", style::RED)
+    } else if r.failed {
+        ("has failures", style::YELLOW)
+    } else {
+        ("all completed", style::GREEN)
+    };
+    vec![
+        Cell::plain(&r.id),
+        Cell::plain(run_when(r)),
+        Cell::plain(if r.readable {
+            r.attempts.to_string()
+        } else {
+            "-".into()
+        }),
+        Cell::plain(if r.readable {
+            short(&r.base).to_string()
+        } else {
+            "-".into()
+        }),
+        Cell::colored(state, color),
+    ]
+}
+
+/// One run in the plain (unstyled) output.
+fn run_line(r: &RunSummary) -> String {
+    let when = run_when(r);
+    if !r.readable {
+        return format!(
+            "{}  {}  UNREADABLE (corrupt or unknown run record)",
+            r.id, when
+        );
+    }
+    format!(
+        "{}  {}  {} attempt(s)  base {}  {}",
+        r.id,
+        when,
+        r.attempts,
+        short(&r.base),
+        if r.failed {
+            "has failures"
+        } else {
+            "all completed"
+        }
+    )
+}
+
+fn log_snapshots(cli: &Cli, repo: &Repo, limit: usize) -> Result<()> {
+    let mut all = snapshot::list(repo)?;
     all.truncate(limit);
     if cli.json {
         print_json(&all, cli.json_envelope)?;
     } else if all.is_empty() {
         println!("no snapshots yet (try: saw-my-agent snapshot)");
     } else if style::on(Stream::Out) {
-        let rows: Vec<Vec<Cell>> = all
-            .iter()
-            .map(|s| {
-                vec![
-                    Cell::colored(short(&s.id), style::YELLOW),
-                    Cell::plain(timefmt::utc(s.created)),
-                    Cell::plain(s.message.trim_start_matches("saw snapshot: ")),
-                ]
-            })
-            .collect();
+        let rows: Vec<Vec<Cell>> = all.iter().map(snapshot_cells).collect();
         print!(
             "{}",
             style::table(true, &["ID", "WHEN (UTC)", "MESSAGE"], &rows)
@@ -157,7 +163,15 @@ pub(super) fn log(cli: &Cli, start: &Path, limit: usize, runs: bool) -> Result<i
             );
         }
     }
-    Ok(0)
+    Ok(())
+}
+
+fn snapshot_cells(s: &Snapshot) -> Vec<Cell> {
+    vec![
+        Cell::colored(short(&s.id), style::YELLOW),
+        Cell::plain(timefmt::utc(s.created)),
+        Cell::plain(s.message.trim_start_matches("saw snapshot: ")),
+    ]
 }
 
 pub(super) fn show(cli: &Cli, start: &Path, id: &str, patch: bool) -> Result<i32> {

@@ -16,6 +16,17 @@ pub use run::run;
 
 const MAX_ITEMS: usize = 10_000;
 const LIMIT: u64 = 16 * 1024 * 1024;
+const MAX_ID_LEN: usize = 128;
+const SHA1_HEX_LEN: usize = 40;
+const SHA256_HEX_LEN: usize = 64;
+/// Activity log format whose closed sessions may be pruned.
+const LOG_VERSION: u64 = 2;
+const MS_PER_DAY: u128 = 86_400_000;
+/// Symlinks, junctions and other redirecting entries are never followed.
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+#[cfg(unix)]
+const PRIVATE_DIR_MODE: u32 = 0o700;
 fn invalid() -> io::Error {
     io::Error::other("unsafe or changed activity state; check prune quarantine")
 }
@@ -28,7 +39,7 @@ fn meta(path: &Path) -> io::Result<Option<Metadata>> {
             #[cfg(windows)]
             {
                 use std::os::windows::fs::MetadataExt;
-                check(m.file_attributes() & 0x400 == 0)?;
+                check(m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)?;
             }
             check(!m.is_symlink())?;
             Ok(Some(m))
@@ -47,7 +58,7 @@ fn directory(path: &Path) -> io::Result<()> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
-            b.mode(0o700);
+            b.mode(PRIVATE_DIR_MODE);
         }
         b.create(path)?;
     }
@@ -65,19 +76,29 @@ fn identity(f: &File) -> io::Result<(u64, u64)> {
     use std::os::windows::io::AsRawHandle;
     // BY_HANDLE_FILE_INFORMATION consists of 13 DWORDs. std's link count
     // and file index accessors are unstable; windows-sys lacks Storage features.
+    const DWORDS: usize = 13;
+    // DWORD positions of the fields used here.
+    const ATTRIBUTES: usize = 0;
+    const VOLUME_SERIAL: usize = 7;
+    const LINK_COUNT: usize = 10;
+    const INDEX_HIGH: usize = 11;
+    const INDEX_LOW: usize = 12;
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn GetFileInformationByHandle(handle: *mut std::ffi::c_void, info: *mut [u32; 13]) -> i32;
+        fn GetFileInformationByHandle(
+            handle: *mut std::ffi::c_void,
+            info: *mut [u32; DWORDS],
+        ) -> i32;
     }
-    let mut info = [0; 13];
+    let mut info = [0; DWORDS];
     // SAFETY: live file handle and writable, DWORD-aligned output of the ABI size.
     if unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    check(info[10] == 1 && info[0] & 0x400 == 0)?;
+    check(info[LINK_COUNT] == 1 && info[ATTRIBUTES] & FILE_ATTRIBUTE_REPARSE_POINT == 0)?;
     Ok((
-        info[7].into(),
-        (u64::from(info[11]) << 32) | u64::from(info[12]),
+        info[VOLUME_SERIAL].into(),
+        (u64::from(info[INDEX_HIGH]) << u32::BITS) | u64::from(info[INDEX_LOW]),
     ))
 }
 fn open(p: &Path) -> io::Result<File> {
@@ -102,11 +123,16 @@ fn hash(repo: &Repo, data: &[u8]) -> io::Result<String> {
         .hash_open_file(f, false)
         .map_err(io::Error::other)?;
     let h = h.trim();
-    check(matches!(h.len(), 40 | 64) && h.bytes().all(|b| b.is_ascii_hexdigit()))?;
+    check(
+        matches!(h.len(), SHA1_HEX_LEN | SHA256_HEX_LEN)
+            && h.bytes().all(|b| b.is_ascii_hexdigit()),
+    )?;
     Ok(h.into())
 }
 fn valid(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    !id.is_empty()
+        && id.len() <= MAX_ID_LEN
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 #[derive(Deserialize)]
 struct Event {
@@ -120,7 +146,7 @@ fn closed(data: &[u8], id: &str) -> Option<u64> {
     let mut last = 0;
     for (i, line) in data.strip_suffix(b"\n")?.split(|b| *b == b'\n').enumerate() {
         let e: Event = serde_json::from_slice(line).ok()?;
-        if end || e.v != 2 || e.session_id != id || e.ts_ms < last || e.ts_ms == 0 {
+        if end || e.v != LOG_VERSION || e.session_id != id || e.ts_ms < last || e.ts_ms == 0 {
             return None;
         }
         match (i, e.event.as_str()) {
@@ -185,7 +211,7 @@ fn inspect(
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?
             .as_millis();
-        check(u128::from(end) + u128::from(days) * 86400000 < now)?;
+        check(u128::from(end) + u128::from(days) * MS_PER_DAY < now)?;
     }
     check(data.len() as u64 == log.len)?;
     let digest = hash(repo, &data)?;

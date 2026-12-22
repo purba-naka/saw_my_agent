@@ -344,6 +344,9 @@ fn diagnostic(stderr: &[u8]) -> String {
     sanitize_diagnostic(String::from_utf8_lossy(stderr).trim(), MAX_DIAGNOSTIC_BYTES)
 }
 
+/// Git stdout beyond this is an error, never a silently cut result.
+const MAX_CAPTURE_BYTES: u64 = 64 * 1024 * 1024;
+
 struct Captured {
     code: i32,
     stdout: Vec<u8>,
@@ -378,7 +381,7 @@ fn capture(cmd: &mut Command, data: Option<&[u8]>, operation: &str) -> Result<Ca
         });
         rx
     }
-    let stdout = collect(running.stdout()?, 64 * 1024 * 1024);
+    let stdout = collect(running.stdout()?, MAX_CAPTURE_BYTES);
     let stderr = collect(running.stderr()?, 64 * 1024);
     let writer = data
         .map(|data| {
@@ -413,7 +416,7 @@ fn capture(cmd: &mut Command, data: Option<&[u8]>, operation: &str) -> Result<Ca
     let stdout = receive(stdout)?;
     let mut stderr = receive(stderr)?;
     stderr.truncate(64 * 1024);
-    if stdout.len() > 64 * 1024 * 1024 {
+    if stdout.len() as u64 > MAX_CAPTURE_BYTES {
         return Err(Error::Operational("Git output exceeded 64 MiB".into()));
     }
     if let Some(writer) = writer
