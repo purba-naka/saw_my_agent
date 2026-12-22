@@ -37,6 +37,9 @@ pub struct Lifecycle {
     pub(super) untyped: Option<bool>,
 }
 
+/// Longer paths than this do not occur; the cap keeps log lines bounded.
+const MAX_CWD_BYTES: usize = 4096;
+
 pub fn record_hook(payload: &[u8], start: &Path) -> Result<()> {
     record_scoped_hook(payload, start, false)
 }
@@ -83,7 +86,11 @@ pub fn record_scoped_hook(payload: &[u8], start: &Path, global: bool) -> Result<
     .map_err(|e| Error::io("opening activity file", e))?;
     let lifecycle = lifecycle_of(&v, event, session, &repo);
     if is_tool {
-        let entry = tool_entry(&v, &lifecycle, tool, mode);
+        let mut entry = tool_entry(&v, &lifecycle, tool, mode);
+        if !entry.input.is_null() {
+            entry.root = Some(repo.root().to_string_lossy().into_owned());
+            entry.cwd = base_of_relative_path(v["cwd"].as_str(), &entry.input);
+        }
         let mut record = serde_json::to_value(entry)?;
         record["event"] = json!(event);
         record["session_id"] = json!(session);
@@ -189,7 +196,7 @@ fn tool_entry(v: &Value, lifecycle: &Lifecycle, tool: &str, mode: RecordingMode)
         v: 2,
         ts_ms: lifecycle.ts_ms,
         tool: clean_tool(tool),
-        input: mode.input(&v["tool_input"]),
+        input: mode.input(tool, &v["tool_input"]),
         ok: (event != "PreToolUse").then_some(!failed),
         duration_ms: v["duration_ms"].as_u64(),
         error: v["error"]
@@ -212,7 +219,20 @@ fn tool_entry(v: &Value, lifecycle: &Lifecycle, tool: &str, mode: RecordingMode)
             .filter(|s| matches!(*s, "completed" | "async_launched"))
             .map(str::to_owned),
         parent_call: None,
+        root: None,
+        cwd: None,
     }
+}
+
+/// The payload's `cwd`, kept only when a relative path cannot be read without
+/// it.
+fn base_of_relative_path(cwd: Option<&str>, input: &Value) -> Option<String> {
+    let relative = ["file_path", "notebook_path"]
+        .iter()
+        .filter_map(|key| input[*key].as_str())
+        .any(|path| !Path::new(path).has_root());
+    cwd.filter(|_| relative)
+        .map(|cwd| truncate_utf8(cwd, MAX_CWD_BYTES).to_owned())
 }
 
 fn write_owner_marker(dir: &Path, session: &str) -> Result<()> {

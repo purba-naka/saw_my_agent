@@ -17,7 +17,7 @@ mod writer;
 mod tests;
 
 pub use hook::{Lifecycle, record_hook, record_scoped_hook};
-pub use model::{Entry, RecordingMode, cap_input, is_mcp, mcp_server, now_ms};
+pub use model::{Entry, IDENTIFYING_FIELDS, RecordingMode, cap_input, is_mcp, mcp_server, now_ms};
 pub use reader::load;
 pub use sessions::{Session, Source, activity_dir, discover, discover_matching};
 pub use settings::{

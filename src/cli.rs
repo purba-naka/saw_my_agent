@@ -137,6 +137,9 @@ pub enum Command {
         /// Include each session's file changes in --text or --json output.
         #[arg(long, conflicts_with_all = ["storage", "prune_days", "recover_prune"])]
         changes: bool,
+        /// Add observations, tool timing and file use per session to --text or --json output.
+        #[arg(long, conflicts_with_all = ["storage", "prune_days", "recover_prune"])]
+        insights: bool,
         /// Report hook log and quarantine sizes.
         #[arg(long,conflicts_with_all=["prune_days","recover_prune","session","text"])]
         storage: bool,

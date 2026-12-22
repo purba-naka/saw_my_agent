@@ -19,7 +19,7 @@ Status: draft v1, updated to match the current source. Simplest design that sati
 
 Delayed abstractions: there is no `Agent` trait yet; `runner` handles `claude`, `maki` and the built-in `mock:pass`/`mock:fail` specs directly. No plugin system, no generic storage trait, no event bus.
 
-Modules (`src/lib.rs`): `activity`, `changes`, `cli`, `commands`, `diff`, `doctor`, `error`, `git`, `guard`, `lock`, `process`, `race`, `restore`, `retention` (private), `runner` (private), `snapshot`, `store`, `style`, `timefmt`, `tui`, `workspace`. `changes` turns a session into read-only file diffs between saw snapshots. `git` builds every git invocation (`Repo.git` is private, exposed via `Repo::git()`); `process` performs all spawning. Larger modules keep their root in `src/foo.rs` and their parts in `src/foo/` (no file over 500 lines, checked by `tests/file_size.rs`).
+Modules (`src/lib.rs`): `activity`, `changes`, `cli`, `commands`, `diff`, `doctor`, `error`, `git`, `guard`, `insights`, `lock`, `process`, `race`, `restore`, `retention` (private), `runner` (private), `snapshot`, `store`, `style`, `timefmt`, `tui`, `workspace`. `changes` turns a session into read-only file diffs between saw snapshots. `insights` derives observations, tool timing and file use from a session and those diffs; it runs no git or model and only reads the file system to resolve links. `git` builds every git invocation (`Repo.git` is private, exposed via `Repo::git()`); `process` performs all spawning. Larger modules keep their root in `src/foo.rs` and their parts in `src/foo/` (no file over 500 lines, checked by `tests/file_size.rs`).
 
 ## 1. System architecture
 

@@ -60,7 +60,11 @@ impl App {
                     Style::default().add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(format!("  {}", utc(s.started_ms / 1000)), dim()),
-                Span::raw(format!("  {} calls", vis.len())),
+                Span::raw(if s.not_loaded {
+                    "  calls not loaded (log over read limit)".to_owned()
+                } else {
+                    format!("  {} calls", vis.len())
+                }),
             ];
             let agents: HashSet<&str> = vis
                 .iter()
@@ -98,7 +102,7 @@ impl App {
                     Style::default().fg(Color::Cyan),
                 ));
             }
-            if s.unreadable_lines > 0 {
+            if s.unreadable_lines > 0 && !s.not_loaded {
                 spans.push(Span::styled(
                     format!("  ⚠ {} unreadable lines", s.unreadable_lines),
                     Style::default().fg(Color::Yellow),
@@ -117,6 +121,7 @@ impl App {
             }
             if !self.filters_active() {
                 self.push_changes(si, width, &mut rows);
+                self.push_insights(si, width, &mut rows);
             }
             let (parents, children) = link_children(&s.entries, &vis);
             let mut drawn = HashSet::new();

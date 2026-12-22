@@ -8,6 +8,7 @@ mod change_rows;
 mod draw;
 mod entry_view;
 mod input;
+mod insight_rows;
 mod refresh;
 mod rows;
 mod runtime;
@@ -46,6 +47,14 @@ pub enum RowKind {
     File,
     /// A patch line, or a note under a change set (`file == NOTE_ROW`).
     Patch,
+    /// Header of a session's insights.
+    Insights,
+    /// One thing to review (`set` is its index).
+    Observation,
+    /// A line of the evidence behind observation `set`.
+    Evidence,
+    /// A line of the tool, file and note tables.
+    InsightLine,
 }
 
 /// `Row::file` of a note line that belongs to the whole change set.
@@ -58,7 +67,8 @@ pub struct Row {
     pub session: usize,
     /// Index into the session's entries (unused for session rows).
     pub entry: usize,
-    /// Change set and file index for `Changes`, `File` and `Patch` rows.
+    /// Change set and file index for `Changes`, `File` and `Patch` rows;
+    /// `set` is the observation index for `Observation` and `Evidence`.
     pub set: usize,
     pub file: usize,
     pub line: Line<'static>,
@@ -89,6 +99,10 @@ pub struct App {
     /// sessions moving in the list.
     open_sets: HashSet<(String, usize)>,
     open_files: HashSet<(String, usize, usize)>,
+    /// Sessions with opened insights, and the opened observations.
+    open_insights: HashSet<String>,
+    open_evidence: HashSet<(String, String)>,
+    insight_cache: RefCell<insight_rows::InsightCache>,
     /// Git results are computed on demand from `draw` (which takes `&self`)
     /// and cached: finished snapshots never change.
     change_cache: RefCell<HashMap<String, Rc<Vec<ChangeSet>>>>,
@@ -122,6 +136,9 @@ impl App {
             stale: false,
             open_sets: HashSet::new(),
             open_files: HashSet::new(),
+            open_insights: HashSet::new(),
+            open_evidence: HashSet::new(),
+            insight_cache: RefCell::default(),
             change_cache: RefCell::default(),
             patch_cache: RefCell::default(),
             patch_errors: RefCell::default(),

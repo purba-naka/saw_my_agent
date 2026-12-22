@@ -8,7 +8,7 @@ use super::{Action, App, NOTE_ROW, Row, RowKind};
 
 impl App {
     /// Moves the selection to the first row matching `want`, if any.
-    fn select_where(&mut self, want: impl Fn(&Row) -> bool) {
+    pub(super) fn select_where(&mut self, want: impl Fn(&Row) -> bool) {
         if let Some(i) = self.rows().iter().position(want) {
             self.selected = i;
         }
@@ -45,10 +45,17 @@ impl App {
         change(self);
         match before {
             Some(r) => {
-                // Filters hide change rows, so those fall back to their session.
+                // Filters hide change and insight rows, so those fall back
+                // to their session.
                 let kind = match r.kind {
                     RowKind::Detail => RowKind::Entry,
-                    RowKind::Changes | RowKind::File | RowKind::Patch => RowKind::Session,
+                    RowKind::Changes
+                    | RowKind::File
+                    | RowKind::Patch
+                    | RowKind::Insights
+                    | RowKind::Observation
+                    | RowKind::Evidence
+                    | RowKind::InsightLine => RowKind::Session,
                     other => other,
                 };
                 self.select_key(kind, r.session, r.entry);
@@ -99,6 +106,9 @@ impl App {
                 if !expand_only {
                     self.close_patch(&r);
                 }
+            }
+            RowKind::Insights | RowKind::Observation | RowKind::Evidence | RowKind::InsightLine => {
+                self.toggle_insight(&r, expand_only)
             }
         }
         self.clamp();
@@ -154,6 +164,9 @@ impl App {
                 }
             }
             RowKind::Patch => self.close_patch(&r),
+            RowKind::Insights | RowKind::Observation | RowKind::Evidence | RowKind::InsightLine => {
+                self.collapse_insight(&r)
+            }
         }
         self.clamp();
     }
@@ -221,6 +234,8 @@ impl App {
                 self.open_entries.clear();
                 self.open_sets.clear();
                 self.open_files.clear();
+                self.open_insights.clear();
+                self.open_evidence.clear();
             }
             KeyCode::Char('/') => self.filtering = true,
             KeyCode::Char('m') => {

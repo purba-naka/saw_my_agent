@@ -20,6 +20,9 @@ fn hook_session(guards: &[Option<&str>]) -> Session {
             })
             .collect(),
         unreadable_lines: 0,
+        log_full: false,
+        shared_guard: false,
+        not_loaded: false,
     }
 }
 

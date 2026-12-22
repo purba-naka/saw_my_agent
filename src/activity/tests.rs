@@ -1,5 +1,7 @@
+mod coverage;
 mod log_values;
 mod settings;
+mod truncation;
 
 use std::fs;
 
@@ -44,9 +46,9 @@ fn entry(tool: &str, input: Value) -> Entry {
 #[test]
 fn huge_inputs_keep_a_preview_and_small_ones_stay_whole() {
     let small = json!({"command": "ls"});
-    assert_eq!(cap_input(small.clone()), small);
+    assert_eq!(cap_input("Write", small.clone()), small);
     let big = json!({"content": "é".repeat(MAX_INPUT_BYTES)});
-    let capped = cap_input(big);
+    let capped = cap_input("Write", big);
     assert_eq!(capped["_truncated"], true);
     assert!(capped["preview"].as_str().unwrap().len() <= PREVIEW_BYTES);
     assert!(capped["_bytes"].as_u64().unwrap() > MAX_INPUT_BYTES as u64);
@@ -311,6 +313,9 @@ fn text_outline_shows_calls_and_expands_inputs_safely() {
             unknown,
         ],
         unreadable_lines: 1,
+        log_full: false,
+        shared_guard: false,
+        not_loaded: false,
     };
     let short = render_text(std::slice::from_ref(&s), false, false);
     assert!(

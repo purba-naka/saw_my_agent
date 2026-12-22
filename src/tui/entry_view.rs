@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
-use crate::activity::{Entry, describe, is_mcp, mcp_server};
+use crate::activity::{Entry, IDENTIFYING_FIELDS, describe, is_mcp, mcp_server};
 use crate::error::sanitize_diagnostic;
 use crate::timefmt::utc;
 
@@ -122,7 +122,9 @@ pub(super) fn columns(
             .and_then(|s| s.split_once("__"))
         {
             method.to_string()
-        } else if e.input["_truncated"] == true {
+        } else if e.input["_truncated"] == true
+            && !IDENTIFYING_FIELDS.iter().any(|k| e.input[*k].is_string())
+        {
             format!("Input truncated · {} bytes", e.input["_bytes"])
         } else if let Some(path) = e.input["file_path"].as_str() {
             let path = std::path::Path::new(path);

@@ -152,6 +152,9 @@ fn guard_session(label: &str) -> Session {
         started_ms: 1_700_000_200_000,
         entries: vec![],
         unreadable_lines: 0,
+        log_full: false,
+        shared_guard: false,
+        not_loaded: false,
     }
 }
 

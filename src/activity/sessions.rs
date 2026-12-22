@@ -1,6 +1,6 @@
 //! Finding recorded sessions: hook logs, race attempts and unnamed guards.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::hook::Lifecycle;
 use super::model::Entry;
 use super::reader::{Log, check_path, read_dir_sorted, read_log};
-use super::{READ_LIMIT, identifier, valid_session};
+use super::{MAX_FILE_BYTES, READ_LIMIT, identifier, valid_session};
 use crate::error::{Error, Result};
 use crate::store::Repo;
 
@@ -42,7 +42,21 @@ pub struct Session {
     pub entries: Vec<Entry>,
     /// Lines that could not be read (corrupt or from a newer version).
     pub unreadable_lines: usize,
+    /// The log reached its size limit, so later calls were not written.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub log_full: bool,
+    /// Another hook session ran under one of the same guards, so the guard's
+    /// file changes are not all this session's.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub shared_guard: bool,
+    /// The log was over the read limit: nothing is known about its calls.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub not_loaded: bool,
 }
+
+/// A log this close to its cap may have dropped calls: no single line is
+/// longer than this.
+const LINE_ROOM: u64 = 64 * 1024;
 
 /// All recorded sessions, newest first. Symlinked files are skipped.
 pub fn discover(repo: &Repo) -> Result<Vec<Session>> {
@@ -94,7 +108,8 @@ pub fn discover_matching(repo: &Repo, filter: Option<&str>) -> Result<Vec<Sessio
     let mut remaining = DISCOVERY_BUDGET;
     let mut loaded = HashSet::new();
     for (_, source, label, path, size) in candidates {
-        let log = if size > remaining || size > READ_LIMIT {
+        let not_loaded = size > remaining || size > READ_LIMIT;
+        let log = if not_loaded {
             Log {
                 bad: 1,
                 ..Log::default()
@@ -123,13 +138,30 @@ pub fn discover_matching(repo: &Repo, filter: Option<&str>) -> Result<Vec<Sessio
             lifecycle: log.lifecycle,
             entries: log.entries,
             unreadable_lines: log.bad,
+            log_full: size + LINE_ROOM >= MAX_FILE_BYTES,
+            shared_guard: false,
+            not_loaded,
         });
     }
+    let unloaded = unloaded_hook_guards(repo, &loaded);
+    mark_shared_guards(&mut out, &unloaded);
     let mut referenced: HashSet<String> = out.iter().flat_map(crate::changes::guard_ids).collect();
-    referenced.extend(unloaded_hook_guards(repo, &loaded));
+    referenced.extend(unloaded);
     out.extend(guard_sessions(repo, &referenced, filter.as_deref()));
     out.sort_by(|a, b| b.started_ms.cmp(&a.started_ms).then(a.label.cmp(&b.label)));
     Ok(out)
+}
+
+fn mark_shared_guards(sessions: &mut [Session], unloaded: &HashSet<String>) {
+    let mut uses: HashMap<String, usize> = HashMap::new();
+    for id in sessions.iter().flat_map(crate::changes::guard_ids) {
+        *uses.entry(id).or_default() += 1;
+    }
+    for session in sessions {
+        session.shared_guard = crate::changes::guard_ids(session)
+            .iter()
+            .any(|id| uses[id] > 1 || unloaded.contains(id));
+    }
 }
 
 /// Guard IDs named by hook logs that were not loaded above (filtered out, over
@@ -207,6 +239,9 @@ fn guard_sessions(repo: &Repo, referenced: &HashSet<String>, filter: Option<&str
                 lifecycle: Vec::new(),
                 entries: Vec::new(),
                 unreadable_lines: 0,
+                log_full: false,
+                shared_guard: false,
+                not_loaded: false,
                 label,
             }
         })

@@ -16,6 +16,20 @@ const MAX_TOOL_NAME_BYTES: usize = 200;
 const MAX_TOOL_NAME_CHARS: usize = 400;
 /// The `recording-mode` file holds one short word.
 const MAX_MODE_BYTES: u64 = 64;
+/// Top-level string fields a truncated input also keeps, so a large call can
+/// still be identified (ADR 0009). Never add content-bearing fields such as
+/// `content`, `old_string` or `prompt`.
+pub const IDENTIFYING_FIELDS: [&str; 6] = [
+    "file_path",
+    "notebook_path",
+    "command",
+    "pattern",
+    "url",
+    "description",
+];
+/// Limits for one kept field, in JSON-escaped bytes without the quotes.
+const FULL_FIELD_BYTES: usize = 2 * 1024;
+const PREVIEW_FIELD_BYTES: usize = 512;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Entry {
@@ -41,6 +55,13 @@ pub struct Entry {
     /// (`parent_tool_use_id`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_call: Option<String>,
+    /// Hook calls with a recorded input: the checkout the call ran in, so its
+    /// paths are still understood from another linked worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    /// Hook calls with a relative file path: the directory it is relative to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
     pub v: u32,
     pub ts_ms: u64,
     pub tool: String,
@@ -82,22 +103,54 @@ pub(super) fn truncate_utf8(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
-/// Keeps small inputs as they are; replaces huge ones with a marker and a
-/// preview so one giant `Write` cannot fill the disk.
-pub fn cap_input(input: Value) -> Value {
-    bounded_input(input, MAX_INPUT_BYTES)
+/// The longest prefix of `s` that takes at most `max` bytes once JSON-escaped.
+/// Counting raw bytes would let control characters grow sixfold on disk.
+fn truncate_escaped(s: &str, max: usize) -> &str {
+    let mut used = 0;
+    for (start, c) in s.char_indices() {
+        used += match c {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+            '\0'..='\u{1f}' => 6,
+            _ => c.len_utf8(),
+        };
+        if used > max {
+            return &s[..start];
+        }
+    }
+    s
 }
 
-fn bounded_input(input: Value, limit: usize) -> Value {
+/// `description` labels an agent launch, but other tools (MCP issue trackers
+/// and the like) put body text in it.
+fn keeps(tool: &str, key: &str) -> bool {
+    key != "description" || matches!(tool, "Agent" | "Task")
+}
+
+/// Keeps small inputs as they are; replaces huge ones with a marker, a
+/// preview and the identifying fields so one giant `Write` cannot fill the disk.
+pub fn cap_input(tool: &str, input: Value) -> Value {
+    bounded_input(tool, input, MAX_INPUT_BYTES, FULL_FIELD_BYTES)
+}
+
+fn bounded_input(tool: &str, input: Value, limit: usize, field_limit: usize) -> Value {
     let text = input.to_string();
     if text.len() <= limit {
         return input;
     }
-    json!({
+    let mut capped = json!({
         "_truncated": true,
         "_bytes": text.len(),
         "preview": truncate_utf8(&text, PREVIEW_BYTES),
-    })
+    });
+    for key in IDENTIFYING_FIELDS
+        .into_iter()
+        .filter(|key| keeps(tool, key))
+    {
+        if let Some(value) = input[key].as_str() {
+            capped[key] = truncate_escaped(value, field_limit).into();
+        }
+    }
+    capped
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -146,11 +199,11 @@ impl RecordingMode {
         }
     }
 
-    pub(super) fn input(self, value: &Value) -> Value {
+    pub(super) fn input(self, tool: &str, value: &Value) -> Value {
         match self {
             Self::Off | Self::Metadata => Value::Null,
-            Self::Preview => bounded_input(value.clone(), PREVIEW_BYTES),
-            Self::Full => cap_input(value.clone()),
+            Self::Preview => bounded_input(tool, value.clone(), PREVIEW_BYTES, PREVIEW_FIELD_BYTES),
+            Self::Full => cap_input(tool, value.clone()),
         }
     }
 }

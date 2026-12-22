@@ -1,4 +1,5 @@
 mod changes;
+mod insights;
 mod tree;
 
 use super::entry_view::{columns, detail_lines, duration, link_children};
@@ -93,6 +94,9 @@ fn fixture() -> Vec<Session> {
                 entry("Grep", json!({"pattern": "foo"}), None),
             ],
             unreadable_lines: 0,
+            log_full: false,
+            shared_guard: false,
+            not_loaded: false,
         },
         Session {
             ended_ms: None,
@@ -102,6 +106,9 @@ fn fixture() -> Vec<Session> {
             started_ms: 1_700_000_100_000,
             entries: vec![entry("Edit", json!({"file_path": "b.rs"}), Some(true))],
             unreadable_lines: 2,
+            log_full: false,
+            shared_guard: false,
+            not_loaded: false,
         },
     ]
 }
@@ -132,20 +139,22 @@ fn render(app: &App) -> String {
 fn default_collapsed_and_expand_by_keys() {
     let mut app = App::new(fixture());
     let t = texts(&app);
-    assert_eq!(t.len(), 6); // 2 sessions + 4 entries of the first
+    assert_eq!(t.len(), 7); // 2 sessions + insights and 4 entries of the first
     assert!(t[0].starts_with("▾ hook abc"));
-    assert!(t[5].starts_with("▸ race r/1"));
-    assert!(t[5].contains("unreadable"));
+    assert!(t[1].contains("▸ Insights"));
+    assert!(t[6].starts_with("▸ race r/1"));
+    assert!(t[6].contains("unreadable"));
+    app.handle_key(key(KeyCode::Down));
     app.handle_key(key(KeyCode::Down));
     app.handle_key(key(KeyCode::Enter));
-    assert!(app.rows().len() > 6);
+    assert!(app.rows().len() > 7);
     assert!(app.rows().iter().any(|r| r.kind == RowKind::Detail));
     app.handle_key(key(KeyCode::Left));
-    assert_eq!(app.rows().len(), 6);
+    assert_eq!(app.rows().len(), 7);
     app.handle_key(key(KeyCode::Char('c')));
     assert_eq!(app.rows().len(), 2);
     app.handle_key(key(KeyCode::Char('e')));
-    assert!(app.rows().len() > 6);
+    assert!(app.rows().len() > 7);
 }
 
 #[test]
@@ -161,7 +170,7 @@ fn filters() {
     assert!(t[1].contains("Grep"));
     app.handle_key(key(KeyCode::Char('/')));
     app.handle_key(key(KeyCode::Esc));
-    assert_eq!(app.rows().len(), 6);
+    assert_eq!(app.rows().len(), 7);
     app.handle_key(key(KeyCode::Char('m')));
     let t = texts(&app);
     assert_eq!(t.len(), 2);
@@ -194,6 +203,7 @@ fn selection_valid_after_filtering_to_nothing() {
 fn detail_has_pretty_input_and_escaped_controls() {
     let mut app = App::new(fixture());
     app.handle_key(key(KeyCode::Down));
+    app.handle_key(key(KeyCode::Down));
     app.handle_key(key(KeyCode::Down)); // the failed Bash call
     app.handle_key(key(KeyCode::Enter));
     let all = texts(&app).join("\n");
@@ -213,6 +223,23 @@ fn truncated_input_is_announced() {
     let l = detail_lines(&e, 80).join("\n");
     assert!(l.contains("truncated"));
     assert!(l.contains("preview"));
+}
+
+#[test]
+fn truncated_input_with_a_kept_field_shows_it_in_the_table() {
+    let target = |input| {
+        let e = entry("Write", input, Some(true));
+        let line = columns(140, Some((&e, false)), std::path::Path::new("repo"), "");
+        line.spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect::<String>()
+    };
+    let path = std::path::Path::new("repo").join("big.rs");
+    let kept = target(json!({"_truncated": true, "_bytes": 9, "file_path": path}));
+    assert!(kept.contains("big.rs") && !kept.contains("truncated"));
+    let none = target(json!({"_truncated": true, "_bytes": 9, "preview": "abc"}));
+    assert!(none.contains("Input truncated · 9 bytes"));
 }
 
 #[test]
@@ -271,7 +298,7 @@ fn table_mouse_and_live_refresh() {
     let click = MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: 5,
-        row: app.body.get().y + 1,
+        row: app.body.get().y + 2, // below the session and insights rows
         modifiers: KeyModifiers::NONE,
     };
     app.mouse(click);

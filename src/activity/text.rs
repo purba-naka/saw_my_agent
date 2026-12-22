@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use super::model::{Entry, is_mcp};
+use super::model::{Entry, IDENTIFYING_FIELDS, is_mcp};
 use super::sessions::Session;
 use crate::error::sanitize_diagnostic;
 use crate::style::{self, paint};
@@ -54,6 +54,12 @@ pub fn describe(e: &Entry) -> String {
         "Agent" | "Task" => pick(&["description", "prompt"]),
         _ => None,
     }
+    // A truncated input is mostly preview text; any kept field says more.
+    .or_else(|| {
+        (i["_truncated"] == true)
+            .then(|| pick(&IDENTIFYING_FIELDS))
+            .flatten()
+    })
     .unwrap_or_else(|| i.to_string());
     let one_line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     sanitize_diagnostic(&one_line, MAX_DESCRIPTION_CHARS)
@@ -101,20 +107,24 @@ fn session_header(s: &Session, colour: bool) -> String {
     } else {
         String::new()
     };
-    let unreadable = if s.unreadable_lines > 0 {
+    let calls = if s.not_loaded {
+        "calls not loaded (log over read limit)".to_owned()
+    } else {
+        format!("{} call(s)", s.entries.len())
+    };
+    let unreadable = if s.unreadable_lines > 0 && !s.not_loaded {
         format!("  ({} unreadable line(s))", s.unreadable_lines)
     } else {
         String::new()
     };
     format!(
-        "{}  {}  {} call(s)  {}{}{}\n",
+        "{}  {}  {calls}  {}{}{}\n",
         paint(
             colour,
             style::BOLD,
             &sanitize_diagnostic(&s.label, MAX_NAME_CHARS)
         ),
         when,
-        s.entries.len(),
         top.join(" "),
         failed_note,
         unreadable,

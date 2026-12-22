@@ -19,7 +19,7 @@
 | Undo what an agent did, untracked files included | `guard` + `restore` |
 | Try several models on one task and keep the best | `race`, `compare`, `adopt` |
 
-> **Status: experimental (0.3.1).** Tested on Windows and Linux; macOS is unverified. It is not a backup or a sandbox, so keep normal backups.
+> **Status: experimental (0.4.0).** Tested on Windows and Linux; macOS is unverified. It is not a backup or a sandbox, so keep normal backups.
 
 ## Install
 
@@ -58,6 +58,7 @@ saw-my-agent restore <id> --apply    # takes a safety snapshot, then restores
 | `q` | Quit |
 
 - A **Changes** row lists the files of each guard or race attempt. These are *all* working-tree changes while the command ran, your own edits included; ignored files are not captured.
+- An **Insights** row lists what is worth a second look (sensitive paths, files outside the checkout, changed manifests, repeated or failing calls, changes without an edit call), each with the calls behind it, plus tool timing and file use. These are observations, not verdicts, and nothing is blocked.
 - Subagent calls nest under the `Agent` call that launched them. When that link is unknown they stay flat, marked `↳`.
 - Plain text and JSON: `activity --text [--expand]`, add `--changes` for files and patches, or use `--json`.
 
@@ -116,7 +117,7 @@ Logs stay local in `.git/saw/`, but **can contain secrets**.
 |---|---|
 | `init`, `doctor [--fix]` | Set up state; check Git, snapshots and interrupted runs |
 | `guard [--timeout s] -- <cmd...>` | Snapshot, run, snapshot, summarise |
-| `activity [session]` | Browse calls and changes (`--text`, `--expand`, `--changes`) |
+| `activity [session]` | Browse calls and changes (`--text`, `--expand`, `--changes`, `--insights`) |
 | `hook` | `--install`, `--uninstall`, `--status`, `--print-config`, `--global`, `--apply` |
 | `show [id]`, `diff <a> [b]`, `log [--runs]` | Inspect snapshots and runs |
 | `snapshot [-m msg]` | Take a snapshot by hand |

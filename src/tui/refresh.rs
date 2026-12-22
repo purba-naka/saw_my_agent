@@ -30,12 +30,8 @@ impl App {
         self.stale = next.is_err();
         let Ok(next) = next else { return };
         self.patch_errors.borrow_mut().clear();
-        // Before the equality check: a guard can finish while its hook
-        // session stays unchanged.
-        let dropped = self.forget_changing_sets(&next);
-        if next == self.sessions {
-            return;
-        }
+        // The rows on screen: taken before any cache is dropped, or they
+        // would be rebuilt differently and the anchors would name other rows.
         let rows = self.rows();
         let selected = rows.get(self.selected);
         // How far into a detail block or a patch the selection was, so it
@@ -43,6 +39,13 @@ impl App {
         let before = &rows[..self.selected.min(rows.len())];
         let detail_offset = detail_offset(before);
         let change_anchor = selected.and_then(|r| self.change_anchor(r, before));
+        let insight_anchor = selected.and_then(|r| self.insight_anchor(r, before));
+        // Before the equality check: a guard can finish while its hook
+        // session stays unchanged.
+        let dropped = self.forget_changing_sets(&next);
+        if next == self.sessions && !dropped {
+            return;
+        }
         let positions = next
             .iter()
             .enumerate()
@@ -50,13 +53,14 @@ impl App {
             .collect();
         self.remap_open_rows(&next, &positions);
         let anchor = selected.and_then(|r| self.call_anchor(r, &next, &positions));
-        self.sessions = next;
-        // `rows()` above ran on the old sessions and may have cached their
-        // sets again.
-        self.forget_recached_sets(&dropped);
+        let old = std::mem::replace(&mut self.sessions, next);
+        self.forget_insights(&old);
         self.restore_call_selection(anchor, detail_offset);
         if let Some(anchor) = change_anchor {
             self.restore_change_selection(anchor);
+        }
+        if let Some(anchor) = insight_anchor {
+            self.restore_insight_selection(anchor);
         }
     }
 
@@ -123,16 +127,16 @@ impl App {
         }
     }
 
-    /// Change rows carry `entry: 0` even in sessions without calls; they are
-    /// found again through `ChangeAnchor`, with the session as fallback.
+    /// Change and insight rows carry `entry: 0` even in sessions without
+    /// calls; they are found again through their own anchors, with the
+    /// session as fallback.
     fn call_anchor(
         &self,
         selected: &Row,
         next: &[Session],
         positions: &Positions,
     ) -> Option<CallAnchor> {
-        if selected.kind != RowKind::Session
-            && !is_change(selected)
+        if matches!(selected.kind, RowKind::Entry | RowKind::Detail)
             && let Some((i, j)) =
                 self.remap_entry(next, positions, selected.session, selected.entry)
         {
@@ -140,17 +144,6 @@ impl App {
         }
         let i = self.remap_session(positions, selected.session)?;
         Some((RowKind::Session, i, 0))
-    }
-
-    fn forget_recached_sets(&self, dropped: &[String]) {
-        if dropped.is_empty() {
-            return;
-        }
-        let mut cache = self.change_cache.borrow_mut();
-        for label in dropped {
-            cache.remove(label);
-        }
-        *self.snapshots.borrow_mut() = None;
     }
 
     fn restore_call_selection(&mut self, anchor: Option<CallAnchor>, detail_offset: usize) {
@@ -191,14 +184,14 @@ impl App {
 
     /// Drops cached change sets that may still change: a guard or race that
     /// was unfinished or unknown, or a hook session that started a new
-    /// guard. Returns the dropped labels. Only sets already in the cache (the
-    /// ones shown) are recomputed, so the cost per tick stays bounded.
-    fn forget_changing_sets(&self, next: &[Session]) -> Vec<String> {
+    /// guard. Returns whether any was dropped. Only sets already in the cache
+    /// (the ones shown) are recomputed, so the cost per tick stays bounded.
+    fn forget_changing_sets(&self, next: &[Session]) -> bool {
         let still_open = |c: &ChangeSet| c.note.as_deref() == Some(changes::STILL_RUNNING);
         // An unknown guard or race set can become known without its session
         // changing (guard finishing, snapshot written after the record).
         let may_resolve = |c: &ChangeSet| c.changes.is_none() && c.origin != "none";
-        let mut dropped = Vec::new();
+        let mut dropped = false;
         self.change_cache.borrow_mut().retain(|label, sets| {
             let keep = next.iter().find(|s| &s.label == label).is_some_and(|new| {
                 let old = self.sessions.iter().find(|s| &s.label == label);
@@ -216,7 +209,7 @@ impl App {
                     && !(unknown && old != Some(new))
             });
             if !keep {
-                dropped.push(label.clone());
+                dropped = true;
             }
             keep
         });

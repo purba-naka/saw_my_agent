@@ -9,6 +9,7 @@ pub mod doctor;
 pub mod error;
 pub mod git;
 pub mod guard;
+pub mod insights;
 pub mod lock;
 pub mod process;
 pub mod race;

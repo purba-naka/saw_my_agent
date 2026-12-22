@@ -100,7 +100,7 @@ fn tree_never_hides_cycles_or_deep_chains() {
     assert_eq!(drawn_calls(&app), [0, 1]);
     let t = texts(&app);
     assert!(
-        t[1].contains("↳ Agent") && t[2].contains("└ Agent"),
+        t[2].contains("↳ Agent") && t[3].contains("└ Agent"),
         "{t:?}"
     );
 
@@ -108,7 +108,7 @@ fn tree_never_hides_cycles_or_deep_chains() {
     let app = App::new(sessions);
     assert_eq!(drawn_calls(&app), (0..12).collect::<Vec<_>>());
     let t = texts(&app);
-    assert!(t[11].contains("↳ Agent"), "first call below the cap: {t:?}");
+    assert!(t[12].contains("↳ Agent"), "first call below the cap: {t:?}");
 }
 
 #[test]

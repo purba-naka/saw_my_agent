@@ -135,7 +135,7 @@ impl Recorder {
             v: 1,
             ts_ms: now_ms(),
             tool: clean_tool(name),
-            input: self.mode.input(input),
+            input: self.mode.input(name, input),
             ok: None,
             duration_ms: None,
             error: None,

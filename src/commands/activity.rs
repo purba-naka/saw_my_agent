@@ -18,6 +18,7 @@ pub(super) fn activity(
     text: bool,
     expand: bool,
     changes: bool,
+    insights: bool,
     storage: bool,
     prune_days: Option<u64>,
     apply: bool,
@@ -38,26 +39,37 @@ pub(super) fn activity(
         && style::on(Stream::Out)
         && std::io::IsTerminal::is_terminal(&std::io::stdin());
     // Change sets cost Git calls, so they are only computed on
-    // request, one session at a time. The cache diffs a guard shared
-    // by several (resumed) sessions once.
+    // request (insights read them too), one session at a time. The
+    // cache diffs a guard shared by several (resumed) sessions once.
+    let detailed = changes || insights;
     let mut change_cache = std::collections::HashMap::new();
-    let snapshots = if changes && !interactive {
+    let snapshots = if detailed && !interactive {
         snapshot::list(&repo)?
     } else {
         Vec::new()
     };
-    if cli.json && changes {
+    let mut change_sets = |session: &crate::activity::Session| {
+        crate::changes::for_session_cached(&repo, session, &snapshots, &mut change_cache)
+    };
+    if cli.json && detailed {
         #[derive(serde::Serialize)]
-        struct WithChanges<'a> {
+        struct Detailed<'a> {
             #[serde(flatten)]
             session: &'a crate::activity::Session,
-            changes: Vec<crate::changes::ChangeSet>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            changes: Option<Vec<crate::changes::ChangeSet>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            insights: Option<crate::insights::Insights>,
         }
-        let mut out: Vec<WithChanges> = Vec::with_capacity(sessions.len());
+        let mut out: Vec<Detailed> = Vec::with_capacity(sessions.len());
         for session in &sessions {
-            let changes =
-                crate::changes::for_session_cached(&repo, session, &snapshots, &mut change_cache);
-            out.push(WithChanges { session, changes });
+            let sets = change_sets(session);
+            let found = insights.then(|| crate::insights::analyse(session, &sets, repo.root()));
+            out.push(Detailed {
+                session,
+                changes: changes.then_some(sets),
+                insights: found,
+            });
         }
         print_json(&out, cli.json_envelope)?;
     } else if cli.json {
@@ -68,19 +80,24 @@ pub(super) fn activity(
         println!(
             "No recorded activity yet.\nInteractive Claude Code sessions: saw-my-agent hook --install\nRaces record it automatically."
         );
-    } else if changes {
+    } else if detailed {
         let colour = style::on(Stream::Out);
         for session in &sessions {
             print!(
                 "{}",
                 crate::activity::render_text(std::slice::from_ref(session), expand, colour)
             );
-            let sets =
-                crate::changes::for_session_cached(&repo, session, &snapshots, &mut change_cache);
-            print!(
-                "{}",
-                crate::changes::render_text(&repo, &sets, expand, colour)
-            );
+            let sets = change_sets(session);
+            if changes {
+                print!(
+                    "{}",
+                    crate::changes::render_text(&repo, &sets, expand, colour)
+                );
+            }
+            if insights {
+                let found = crate::insights::analyse(session, &sets, repo.root());
+                print!("{}", crate::insights::render_text(&found, session, colour));
+            }
         }
     } else {
         print!(

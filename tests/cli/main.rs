@@ -11,4 +11,5 @@ mod guard;
 mod helpers;
 mod hooks_config;
 mod hooks_record;
+mod insights;
 mod race;

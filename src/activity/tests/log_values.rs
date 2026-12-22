@@ -74,6 +74,9 @@ fn hostile_log_values_are_dropped_and_rendering_does_not_panic() {
         lifecycle: vec![],
         entries: vec![e, evil],
         unreadable_lines: 0,
+        log_full: false,
+        shared_guard: false,
+        not_loaded: false,
     };
     let out = render_text(&[s], true, false);
     assert!(out.contains("subagent a\u{e9}\u{e9}\u{e9}\u{e9}"), "{out}");
