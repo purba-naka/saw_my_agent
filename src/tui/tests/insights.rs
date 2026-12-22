@@ -83,16 +83,26 @@ fn opens_and_closes_with_static_tables() {
     let table = lines(&app, RowKind::InsightLine).join("\n");
     for want in [
         "Tools",
-        "3 calls  0 failed  0 unknown  total 4.5s  median 1.5s",
+        "Calls  Failed  Unknown    Total   Median",
         "MCP servers",
-        "1 call  0 failed  1 unknown  total —  median —",
         "Files",
-        "1 read  0 edits  —  src/a.rs",
+        "Reads  Edits",
         "Notes",
         "shell commands",
     ] {
         assert!(table.contains(want), "{want}: {table}");
     }
+
+    // Numbers sit right-aligned under their titles.
+    let tables = lines(&app, RowKind::InsightLine);
+    let row = |start: &str| {
+        let found = tables.iter().find(|l| l.trim_start().starts_with(start));
+        found.unwrap().split_whitespace().collect::<Vec<_>>()
+    };
+    assert_eq!(row("Bash "), ["Bash", "3", "0", "0", "4.5s", "1.5s"]);
+    assert_eq!(row("github "), ["github", "1", "0", "1", "—", "—"]);
+    assert_eq!(row("src/a.rs"), ["src/a.rs", "1", "0"]);
+    assert_eq!(tables.last().unwrap(), "", "blank line before the calls");
 
     // Enter on a table line does nothing; Left closes the block.
     select(&mut app, RowKind::InsightLine);
@@ -283,6 +293,34 @@ fn an_open_streak_stays_open_when_an_earlier_call_fails_late() {
     // Still closable.
     app.handle_key(key(KeyCode::Left));
     assert!(app.open_evidence.is_empty());
+}
+
+#[test]
+fn long_names_keep_their_end_and_stay_aligned() {
+    let mut sessions = repeated();
+    sessions[0].entries = [
+        "mcp__playwright__browser_navigate",
+        "mcp__playwright__browser_run_code_unsafe",
+    ]
+    .map(|tool| entry(tool, json!({}), Some(true)))
+    .to_vec();
+    let mut app = App::new(sessions);
+    select(&mut app, RowKind::Insights);
+    app.handle_key(key(KeyCode::Enter));
+    for (width, navigate) in [(120, "playwright›browser_navigate "), (50, "_navigate ")] {
+        app.width.set(width);
+        let tables = lines(&app, RowKind::InsightLine);
+        // The first section, between its blank lines.
+        let tools: Vec<&String> = tables
+            .iter()
+            .skip(1)
+            .take_while(|l| !l.is_empty())
+            .collect();
+        assert!(tools.iter().any(|l| l.contains(navigate)), "{tools:?}");
+        // Heading and rows end in the same column.
+        let ends: Vec<usize> = tools.iter().map(|l| l.chars().count()).collect();
+        assert!(ends.windows(2).all(|w| w[0] == w[1]), "{tools:?}");
+    }
 }
 
 #[test]

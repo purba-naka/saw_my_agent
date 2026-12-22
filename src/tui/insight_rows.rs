@@ -9,9 +9,10 @@ use ratatui::text::{Line, Span};
 
 use crate::activity::{Entry, Session, describe};
 use crate::changes::ChangeSet;
-use crate::insights::{self, FileStat, Insights, Observation, ObservationKind, ToolStat};
+use crate::insights::{self, Insights, Observation, ObservationKind};
 
-use super::text::{clean, clock, dim, display_tool, fit, fmt_duration, wrap};
+use super::insight_table::{file_table, tool_name_width, tool_table};
+use super::text::{clean, clock, dim, display_tool, fit, wrap};
 use super::{App, Row, RowKind};
 
 /// Calls (and, separately, paths) listed under one opened observation.
@@ -98,7 +99,12 @@ impl App {
                 && keys_of(o, &s.entries)
                     .into_iter()
                     .any(|key| self.open_evidence.contains(&(s.label.clone(), key)));
-            rows.push(row(si, RowKind::Observation, k, observation_line(o, shown)));
+            rows.push(row(
+                si,
+                RowKind::Observation,
+                k,
+                observation_line(o, shown, width),
+            ));
             if shown {
                 rows.extend(
                     evidence_lines(o, &s.entries, width)
@@ -248,12 +254,12 @@ fn row(session: usize, kind: RowKind, set: usize, line: Line<'static>) -> Row {
 
 /// Names for an observation that survive the session growing: its path for
 /// file-based kinds, any of its calls for call-based ones (a streak can gain
-/// an earlier call when a parallel one fails late). There is only one
-/// `ChangedWithoutEdit`. Never empty.
+/// an earlier call when a parallel one fails late). Never empty.
 fn keys_of(o: &Observation, entries: &[Entry]) -> Vec<String> {
     let key = |about: &str| format!("{:?} {about}", o.kind);
     match o.kind {
-        ObservationKind::ChangedWithoutEdit => vec![key("")],
+        // One per session, however many paths it names.
+        ObservationKind::ChangedWithoutEdit | ObservationKind::OutsideCheckout => vec![key("")],
         ObservationKind::Repeated | ObservationKind::FailureStreak => o
             .calls
             .iter()
@@ -300,13 +306,12 @@ fn header(found: &Insights, open: bool) -> Line<'static> {
     ])
 }
 
-fn observation_line(o: &Observation, shown: bool) -> Line<'static> {
+fn observation_line(o: &Observation, shown: bool, width: usize) -> Line<'static> {
+    let marker = format!("    {} ", if shown { "▾" } else { "▸" });
+    let room = width.saturating_sub(Line::raw(marker.as_str()).width());
     Line::from(vec![
-        Span::styled(
-            format!("    {} ", if shown { "▾" } else { "▸" }),
-            Style::default().fg(Color::Yellow),
-        ),
-        Span::raw(one_line(&o.text)),
+        Span::styled(marker, Style::default().fg(Color::Yellow)),
+        Span::raw(fit(&one_line(&o.text), room).trim_end().to_owned()),
     ])
 }
 
@@ -355,104 +360,62 @@ fn evidence_lines(o: &Observation, entries: &[Entry], width: usize) -> Vec<Line<
         out.push(evidence_line(&text, gray, width));
     }
     more(&mut out, o.calls.len(), "calls");
-    for path in o.paths.iter().take(EVIDENCE) {
-        out.push(evidence_line(&one_line(path), gray, width));
-    }
-    more(&mut out, o.paths.len(), "paths");
-    out
-}
-
-fn heading(title: &str) -> Line<'static> {
-    Line::from(Span::styled(
-        format!("    {title}"),
-        Style::default().add_modifier(Modifier::BOLD),
-    ))
-}
-
-/// A table line. Cut with `…` so a narrow screen never shows a shortened
-/// number as if it were whole.
-fn plain(text: String, width: usize) -> Line<'static> {
-    let room = width.saturating_sub(6);
-    Line::from(Span::styled(
-        format!("      {}", fit(&text, room).trim_end()),
-        Style::default().fg(Color::Gray),
-    ))
-}
-
-fn push_more(out: &mut Vec<Line<'static>>, total: usize, shown: usize, width: usize) {
-    if total > shown {
-        out.push(plain(format!("… and {} more", total - shown), width));
-    }
-}
-
-/// Tool, server and file tables and the notes.
-fn static_lines(found: &Insights, width: usize) -> Vec<Line<'static>> {
-    let mut out = Vec::new();
-    push_stats(&mut out, "Tools", &found.tools, TOP_TOOLS, width);
-    let all = found.servers.len();
-    push_stats(&mut out, "MCP servers", &found.servers, all, width);
-    if !found.files.is_empty() {
-        out.push(heading("Files"));
-        out.extend(
-            found
-                .files
-                .iter()
-                .take(TOP_FILES)
-                .map(|f| file_line(f, width)),
-        );
-        push_more(&mut out, found.files.len(), TOP_FILES, width);
-    }
-    if !found.notes.is_empty() {
-        out.push(heading("Notes"));
-        let mut wrapped = Vec::new();
-        for note in &found.notes {
-            wrap(&one_line(note), width.saturating_sub(6), &mut wrapped);
+    // Calls show their own path; list paths only when no call names them.
+    if o.calls.is_empty() {
+        for path in o.paths.iter().take(EVIDENCE) {
+            out.push(evidence_line(&one_line(path), gray, width));
         }
-        out.extend(
-            wrapped
-                .into_iter()
-                .map(|l| Line::from(Span::styled(format!("      {l}"), dim()))),
-        );
+        more(&mut out, o.paths.len(), "paths");
     }
     out
 }
 
-fn push_stats(
-    out: &mut Vec<Line<'static>>,
-    title: &str,
-    stats: &[ToolStat],
-    top: usize,
-    width: usize,
-) {
-    if stats.is_empty() {
-        return;
+/// Tool, server and file tables and the notes, each set apart by a blank line,
+/// with one more before the calls below.
+fn static_lines(found: &Insights, width: usize) -> Vec<Line<'static>> {
+    // The same tools decide both widths, whichever of them are listed.
+    let names = tool_name_width(&found.tools);
+    let servers = found.servers.len();
+    let mut tools = tool_table("Tools", &found.tools, names, TOP_TOOLS, width);
+    push_more(&mut tools, found.tools.len(), TOP_TOOLS);
+    let mcp = tool_table("MCP servers", &found.servers, names, servers, width);
+    let mut files = file_table(&found.files, TOP_FILES, width);
+    push_more(&mut files, found.files.len(), TOP_FILES);
+
+    let mut out = Vec::new();
+    for section in [tools, mcp, files, note_lines(&found.notes, width)] {
+        if !section.is_empty() {
+            out.push(Line::default());
+            out.extend(section);
+        }
     }
-    out.push(heading(title));
-    let name_width = (width / 5).clamp(8, 20);
-    // An unknown duration is a dash, never zero.
-    let time = |ms: Option<u64>| ms.map_or_else(|| "—".to_owned(), fmt_duration);
-    for s in stats.iter().take(top) {
-        let text = format!(
-            "{} {}  {} failed  {} unknown  total {}  median {}",
-            fit(&display_tool(&s.name), name_width),
-            plural(s.calls, "call"),
-            s.failed,
-            s.unknown,
-            time(s.total_ms),
-            time(s.median_ms),
-        );
-        out.push(plain(text, width));
-    }
-    push_more(out, stats.len(), top, width);
+    out.push(Line::default());
+    out
 }
 
-fn file_line(f: &FileStat, width: usize) -> Line<'static> {
-    let text = format!(
-        "{}  {}  {}  {}",
-        plural(f.reads, "read"),
-        plural(f.edits, "edit"),
-        f.changed.unwrap_or('—'),
-        one_line(&f.path)
+fn note_lines(notes: &[String], width: usize) -> Vec<Line<'static>> {
+    if notes.is_empty() {
+        return Vec::new();
+    }
+    let title = Style::default()
+        .fg(Color::LightCyan)
+        .add_modifier(Modifier::BOLD);
+    let mut wrapped = Vec::new();
+    for note in notes {
+        wrap(&one_line(note), width.saturating_sub(6), &mut wrapped);
+    }
+    let mut out = vec![Line::from(Span::styled("    Notes", title))];
+    out.extend(
+        wrapped
+            .into_iter()
+            .map(|l| Line::from(Span::styled(format!("      {l}"), dim()))),
     );
-    plain(text, width)
+    out
+}
+
+fn push_more(out: &mut Vec<Line<'static>>, total: usize, shown: usize) {
+    if total > shown {
+        let text = format!("      … and {} more", total - shown);
+        out.push(Line::from(Span::styled(text, dim())));
+    }
 }

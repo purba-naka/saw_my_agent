@@ -9,6 +9,7 @@ mod draw;
 mod entry_view;
 mod input;
 mod insight_rows;
+mod insight_table;
 mod refresh;
 mod rows;
 mod runtime;

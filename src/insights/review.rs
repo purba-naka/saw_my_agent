@@ -104,15 +104,47 @@ pub(super) fn outside_worktree(index: &FileIndex) -> Vec<Observation> {
     )
 }
 
+/// One observation for all such files: a line each would bury the rest.
 fn calls_outside(index: &FileIndex, place: Place, wording: &str) -> Vec<Observation> {
-    index
+    let files: Vec<&FileUse> = index
         .files()
         .filter(|f| f.place == place && !f.calls().is_empty())
-        .map(|f| {
-            let what = format!("{} file-tool call(s) {wording}", f.calls().len());
-            about(ObservationKind::OutsideCheckout, &what, f)
-        })
-        .collect()
+        .collect();
+    let mut calls: Vec<usize> = files.iter().flat_map(|f| f.calls()).collect();
+    calls.sort_unstable();
+    let text = match files.as_slice() {
+        [] => return Vec::new(),
+        [file] => format!(
+            "{} file-tool call(s) {wording}: {}",
+            calls.len(),
+            one_line(&file.path)
+        ),
+        _ => {
+            let folder = shared_folder(&files)
+                .map_or_else(String::new, |dir| format!(", all in {}", one_line(dir)));
+            format!(
+                "{} files {wording} ({} calls){folder}",
+                files.len(),
+                calls.len()
+            )
+        }
+    };
+    vec![Observation {
+        kind: ObservationKind::OutsideCheckout,
+        text,
+        calls,
+        paths: files.iter().map(|f| f.path.clone()).collect(),
+    }]
+}
+
+/// The folder holding every one of `files`, if there is just one.
+fn shared_folder<'a>(files: &[&'a FileUse]) -> Option<&'a str> {
+    let folder = |f: &'a FileUse| f.path.rsplit_once('/').map(|(dir, _)| dir);
+    let first = folder(files.first()?)?;
+    files
+        .iter()
+        .all(|f| folder(f) == Some(first))
+        .then_some(first)
 }
 
 pub(super) fn manifests(index: &FileIndex) -> Vec<Observation> {

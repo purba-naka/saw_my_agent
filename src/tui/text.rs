@@ -61,6 +61,31 @@ pub(super) fn fit(text: &str, width: usize) -> String {
     out
 }
 
+/// Like `fit`, but keeps the end of `text`: what tells paths and tool names
+/// apart.
+pub(super) fn fit_end(text: &str, width: usize) -> String {
+    let line = Line::raw(text);
+    if line.width() <= width {
+        return fit(text, width);
+    }
+    let graphemes: Vec<&str> = line
+        .styled_graphemes(Style::default())
+        .map(|g| g.symbol)
+        .collect();
+    // One column is taken by the `…`.
+    let mut used = 1;
+    let mut start = graphemes.len();
+    while start > 0 {
+        let n = Span::raw(graphemes[start - 1]).width();
+        if used + n > width {
+            break;
+        }
+        used += n;
+        start -= 1;
+    }
+    fit(&format!("…{}", graphemes[start..].concat()), width)
+}
+
 /// Wraps at spaces where possible; continuation lines are indented two
 /// columns past the original line so `key: value` blocks stay readable.
 pub(super) fn wrap(text: &str, width: usize, out: &mut Vec<String>) {

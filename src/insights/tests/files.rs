@@ -56,15 +56,24 @@ fn outside_this_checkout_for_hook_sessions_only() {
         file("Read", "inside.rs"),
     ];
     let i = run(entries.clone(), &[]);
-    let paths: Vec<&str> = of(&i, ObservationKind::OutsideCheckout)
-        .iter()
-        .map(|o| o.paths[0].as_str())
-        .collect();
+    let found = of(&i, ObservationKind::OutsideCheckout);
+    assert_eq!(found.len(), 1);
+    // Case decides the order of names on some platforms.
+    let mut paths: Vec<&str> = found[0].paths.iter().map(String::as_str).collect();
+    paths.sort_unstable();
     assert_eq!(
         paths,
         ["../sibling/c.rs", "C:/work/d.rs", "C:/work/repo-other/b.rs"]
     );
-    assert!(i.observations[0].text.contains("outside its checkout"));
+    assert_eq!(found[0].calls, [0, 1, 2]);
+    assert_eq!(found[0].text, "3 files outside its checkout (3 calls)");
+
+    let same_folder = ["/tmp/shots/a.png", "/tmp/shots/b.png"].map(|p| file("Read", p));
+    let i = run(same_folder.to_vec(), &[]);
+    assert_eq!(
+        i.observations[0].text,
+        "2 files outside its checkout (2 calls), all in /tmp/shots"
+    );
 
     let race = Session {
         source: Source::Race,
