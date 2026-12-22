@@ -16,10 +16,12 @@ use crate::insights::{self, TouchedFile};
 use crate::store::Repo;
 
 mod commands;
+mod declared;
 mod findings;
 mod installed;
 mod managers;
 mod manifests;
+mod options;
 mod origins;
 mod packages;
 mod requests;
@@ -35,6 +37,10 @@ pub use text::{render_text, summary};
 
 /// Lockfiles of large projects are a few MiB.
 const MAX_MANIFEST_BYTES: u64 = 8 * 1024 * 1024;
+/// Each one takes a few Git processes.
+const MAX_MANIFESTS: usize = 200;
+/// Nobody reads more; a hostile file could give very many.
+const MAX_FINDINGS: usize = 100;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Attention {
@@ -44,7 +50,7 @@ pub struct Attention {
     pub not_checked: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Level {
     /// Worth looking at now.
@@ -52,7 +58,7 @@ pub enum Level {
     Note,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FindingKind {
     /// Not from the ecosystem's usual registry.
@@ -89,37 +95,81 @@ pub struct Packages {
     differences: Vec<Difference>,
     /// Changed files that list packages but were not read, with the reason.
     unread: Vec<String>,
+    /// Changed files inside installed packages.
+    installed: usize,
 }
 
 /// Reads the old and new content of changed manifests from Git objects.
 pub fn compare_packages(repo: &Repo, sets: &[ChangeSet]) -> Packages {
     let mut packages = Packages::default();
-    let changes = sets.iter().enumerate().flat_map(|(set, s)| {
-        let changes = s.changes.iter().flatten();
-        changes.map(move |change| (set, change))
-    });
-    for (index, change) in changes {
-        let Some(kind) = manifests::kind(&change.path) else {
-            continue;
-        };
-        if change.letter() == 'D' {
-            let gone = kind
-                .ecosystem()
-                .map(|e| manifests::deleted(&change.path, e));
-            packages
-                .differences
-                .extend(gone.map(|d| Difference { set: index, ..d }));
-            continue;
+    for (index, set) in sets.iter().enumerate() {
+        let mut changes = Vec::new();
+        for change in set.changes.iter().flatten() {
+            let Some(kind) = manifests::kind(&change.path) else {
+                continue;
+            };
+            if manifests::is_installed(&change.path) {
+                packages.installed += 1;
+            } else {
+                changes.push((kind, change));
+            }
         }
-        match difference(repo, kind, change) {
-            Ok(d) => packages.differences.push(Difference { set: index, ..d }),
-            Err(why) => packages.unread.push(format!("{} ({why})", change.path)),
+        for &(kind, change) in &changes {
+            if change.letter() == 'D' {
+                let gone = kind
+                    .ecosystem()
+                    .map(|e| manifests::deleted(&change.path, e));
+                packages
+                    .differences
+                    .extend(gone.map(|d| Difference { set: index, ..d }));
+                continue;
+            }
+            let compared = if packages.differences.len() < MAX_MANIFESTS {
+                difference(repo, kind, change, old_content(&changes, kind, change))
+            } else {
+                Err("too many package files")
+            };
+            match compared {
+                Ok(d) => packages.differences.push(Difference { set: index, ..d }),
+                Err(why) => packages.unread.push(format!("{} ({why})", change.path)),
+            }
         }
     }
+    packages.unread.sort();
+    packages.unread.dedup();
     packages
 }
 
-fn difference(repo: &Repo, kind: Kind, change: &Change) -> Result<Difference, &'static str> {
+/// The blob to compare with; for a file that was moved, the one it had before.
+fn old_content<'a>(
+    changes: &[(Kind, &'a Change)],
+    kind: Kind,
+    change: &'a Change,
+) -> Option<&'a str> {
+    if change.letter() != 'A' {
+        return Some(&change.old_oid);
+    }
+    let with = |letter| {
+        let same = changes
+            .iter()
+            .filter(move |(k, c)| *k == kind && c.letter() == letter);
+        same.map(|(_, c)| *c)
+    };
+    let same = with('D').find(|gone| gone.old_oid == change.new_oid);
+    // Moved and edited: only clear when there is one of each.
+    let single = || {
+        let gone = with('D').next()?;
+        (with('D').count() == 1 && with('A').count() == 1).then_some(gone)
+    };
+    same.or_else(single).map(|gone| gone.old_oid.as_str())
+}
+
+fn difference(
+    repo: &Repo,
+    kind: Kind,
+    change: &Change,
+    old: Option<&str>,
+) -> Result<Difference, &'static str> {
     if kind == Kind::Unread {
         return Err("format not supported");
     }
@@ -131,11 +181,7 @@ fn difference(repo: &Repo, kind: Kind, change: &Change) -> Result<Difference, &'
         let bytes = repo.git().blob_bytes(oid).map_err(|_| "not readable")?;
         manifests::read(kind, &bytes).ok_or("unexpected content")
     };
-    // An all-zero ID stands for a file that did not exist.
-    let old = match change.old_oid.bytes().all(|b| b == b'0') {
-        true => None,
-        false => Some(load(&change.old_oid)?),
-    };
+    let old = old.map(load).transpose()?;
     let new = load(&change.new_oid)?;
     Ok(manifests::compare(&change.path, old.as_ref(), &new))
 }
@@ -200,8 +246,13 @@ pub fn analyse(
     }
     // Stable, so findings of one level stay in the order above.
     found.sort_by_key(|f| f.level);
+    let more = found.len().saturating_sub(MAX_FINDINGS);
+    found.truncate(MAX_FINDINGS);
 
     let mut not_checked = vec![CVE_NOTE.to_owned()];
+    if more > 0 {
+        not_checked.push(format!("{more} more finding(s) are not listed."));
+    }
     not_checked.extend(gaps(session, sets, packages));
     for (count, what) in [
         (
@@ -251,6 +302,12 @@ fn gaps(session: &Session, sets: &[ChangeSet], packages: &Packages) -> Vec<Strin
     if !packages.unread.is_empty() {
         let files = findings::listed(&packages.unread);
         gaps.push(format!("Changed but not read: {files}."));
+    }
+    if packages.installed > 0 {
+        gaps.push(format!(
+            "{} package file(s) inside node_modules or a virtual environment were not read.",
+            packages.installed
+        ));
     }
     if session.not_loaded {
         gaps.push("The log is over the read limit; its calls were not examined.".into());

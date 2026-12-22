@@ -75,7 +75,7 @@ fn event_loop(
                 {
                     app.mouse(m)
                 }
-                Event::Resize(..) => {}
+                Event::Resize(columns, _) => app.resize(columns),
                 _ if tick.elapsed() < interval => continue,
                 _ => {}
             }

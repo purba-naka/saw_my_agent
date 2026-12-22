@@ -14,6 +14,11 @@ use super::{App, RowKind};
 
 const HELP: &str = " ↑↓ Move   Enter/Click Details   Tab Filter   / Search   q quit   e/c Expand/Collapse   m MCP   f Failed";
 
+/// The last column is for the scroll bar.
+pub(super) fn text_width(columns: u16) -> usize {
+    columns.saturating_sub(1) as usize
+}
+
 impl App {
     pub(super) fn header(&self) -> Line<'static> {
         let calls: usize = self.sessions.iter().map(|s| s.entries.len()).sum();
@@ -89,7 +94,7 @@ impl App {
         ])
         .areas(frame.area());
         self.body.set(body);
-        self.width.set(body.width.saturating_sub(1) as usize);
+        self.width.set(text_width(body.width));
         frame.render_widget(Paragraph::new(self.header()), head);
         frame.render_widget(Paragraph::new(self.filters()), filters);
         frame.render_widget(

@@ -6,6 +6,8 @@ use crate::activity::{Session, Source};
 use crate::changes::{self, ChangeSet};
 use crate::error::Result;
 
+use super::attention_rows::AttentionAnchor;
+use super::insight_rows::InsightAnchor;
 use super::{App, Row, RowKind};
 
 /// The selected change, file or patch row, by label so it can be found again
@@ -22,6 +24,17 @@ struct ChangeAnchor {
 /// Selected session or call row, as `(kind, session, entry)` in new indices.
 type CallAnchor = (RowKind, usize, usize);
 
+/// What was selected, to be found again after the rows changed.
+struct Anchors {
+    change: Option<ChangeAnchor>,
+    insight: Option<InsightAnchor>,
+    attention: Option<AttentionAnchor>,
+    call: Option<CallAnchor>,
+    /// How far into a detail block the selection was, so it stays on the same
+    /// line instead of jumping to the first one.
+    detail_offset: usize,
+}
+
 /// Session label to index in the new list.
 type Positions<'a> = HashMap<&'a String, usize>;
 
@@ -30,41 +43,53 @@ impl App {
         self.stale = next.is_err();
         let Ok(next) = next else { return };
         self.patch_errors.borrow_mut().clear();
-        // The rows on screen: taken before any cache is dropped, or they
-        // would be rebuilt differently and the anchors would name other rows.
-        let rows = self.rows();
-        let selected = rows.get(self.selected);
-        // How far into a detail block or a patch the selection was, so it
-        // stays on the same line instead of jumping to the first one.
-        let before = &rows[..self.selected.min(rows.len())];
-        let detail_offset = detail_offset(before);
-        let change_anchor = selected.and_then(|r| self.change_anchor(r, before));
-        let insight_anchor = selected.and_then(|r| self.insight_anchor(r, before));
-        let attention_anchor = selected.and_then(|r| self.attention_anchor(r, before));
+        // Taken before any cache is dropped, or the rows would be rebuilt
+        // differently and the anchors would name other ones.
+        let positions = positions(&next);
+        let anchors = self.anchors(&next, &positions);
         // Before the equality check: a guard can finish while its hook
         // session stays unchanged.
         let dropped = self.forget_changing_sets(&next);
         if next == self.sessions && !dropped {
             return;
         }
-        let positions = next
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (&s.label, i))
-            .collect();
         self.remap_open_rows(&next, &positions);
-        let anchor = selected.and_then(|r| self.call_anchor(r, &next, &positions));
+        drop(positions);
         let old = std::mem::replace(&mut self.sessions, next);
         self.forget_insights(&old);
         self.forget_attention(&old);
-        self.restore_call_selection(anchor, detail_offset);
-        if let Some(anchor) = change_anchor {
+        self.restore(anchors);
+    }
+
+    /// Another width wraps text into more or fewer rows.
+    pub(super) fn resize(&mut self, columns: u16) {
+        let anchors = self.anchors(&self.sessions, &positions(&self.sessions));
+        self.width.set(super::draw::text_width(columns));
+        self.restore(anchors);
+    }
+
+    fn anchors(&self, next: &[Session], positions: &Positions) -> Anchors {
+        let rows = self.rows();
+        let selected = rows.get(self.selected);
+        let before = &rows[..self.selected.min(rows.len())];
+        Anchors {
+            change: selected.and_then(|r| self.change_anchor(r, before)),
+            insight: selected.and_then(|r| self.insight_anchor(r, before)),
+            attention: selected.and_then(|r| self.attention_anchor(r, before)),
+            call: selected.and_then(|r| self.call_anchor(r, next, positions)),
+            detail_offset: detail_offset(before),
+        }
+    }
+
+    fn restore(&mut self, anchors: Anchors) {
+        self.restore_call_selection(anchors.call, anchors.detail_offset);
+        if let Some(anchor) = anchors.change {
             self.restore_change_selection(anchor);
         }
-        if let Some(anchor) = insight_anchor {
+        if let Some(anchor) = anchors.insight {
             self.restore_insight_selection(anchor);
         }
-        if let Some(anchor) = attention_anchor {
+        if let Some(anchor) = anchors.attention {
             self.restore_attention_selection(anchor);
         }
     }
@@ -221,6 +246,11 @@ impl App {
         *self.snapshots.borrow_mut() = None;
         dropped
     }
+}
+
+fn positions(sessions: &[Session]) -> Positions<'_> {
+    let labels = sessions.iter().enumerate();
+    labels.map(|(i, s)| (&s.label, i)).collect()
 }
 
 fn is_change(r: &Row) -> bool {

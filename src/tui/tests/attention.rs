@@ -158,3 +158,19 @@ fn filters_collapse_all_and_narrow_widths() {
     press(&mut app, KeyCode::Char('c'));
     assert!(app.open_attention.is_empty() && app.open_findings.is_empty());
 }
+
+#[test]
+fn another_width_keeps_the_selection() {
+    let mut app = opened(risky());
+    for kind in [RowKind::Finding, RowKind::Insights, RowKind::FindingLine] {
+        app.resize(30);
+        app.selected = find(&app, kind).unwrap();
+        for columns in [120, 1, 60, 30] {
+            app.resize(columns);
+            assert_eq!(app.current().map(|r| r.kind), Some(kind), "{columns}");
+        }
+    }
+    press(&mut app, KeyCode::End);
+    app.resize(120);
+    assert!(app.current().is_some());
+}

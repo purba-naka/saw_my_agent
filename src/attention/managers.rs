@@ -2,62 +2,14 @@
 //! Cargo.
 
 use super::commands::{Requested, Step, program_name, push_registry, without_options};
+use super::options::{Args, CARGO_VALUES, NODE_VALUES, PIP_REGISTRIES, PIP_VALUES, python_values};
 use super::{Ecosystem, Origin, origins};
+
+/// Add a package for one run of uv.
+const WITH: [&str; 2] = ["--with", "-w"];
 
 /// `uv run python -m pip …` is followed this deep.
 const MAX_DEPTH: usize = 3;
-
-/// Command-line words after the program, sorted into what matters here.
-#[derive(Default)]
-struct Args {
-    /// Words that are neither options nor their values.
-    plain: Vec<String>,
-    flags: Vec<String>,
-    values: Vec<(String, String)>,
-}
-
-impl Args {
-    /// `with_value` lists the options whose value is the next word.
-    fn parse(words: &[String], with_value: &[&str]) -> Args {
-        let mut args = Args::default();
-        let mut words = words.iter();
-        while let Some(word) = words.next() {
-            if !word.starts_with('-') || word == "-" {
-                args.plain.push(word.clone());
-            } else if let Some((name, value)) = word.split_once('=') {
-                args.values.push((name.to_owned(), value.to_owned()));
-            } else if with_value.contains(&word.as_str()) {
-                let value = words.next().cloned().unwrap_or_default();
-                args.values.push((word.clone(), value));
-            } else {
-                args.flags.push(word.clone());
-            }
-        }
-        args
-    }
-
-    fn has(&self, names: &[&str]) -> bool {
-        self.flags.iter().any(|f| names.contains(&f.as_str()))
-    }
-
-    fn all(&self, names: &[&str]) -> impl Iterator<Item = &str> {
-        let wanted = self.values.iter();
-        let wanted = wanted.filter(move |(name, _)| names.contains(&name.as_str()));
-        wanted.map(|(_, value)| value.as_str())
-    }
-
-    fn registries(&self, names: &[&str], found: &mut Vec<Step>) {
-        for value in self.all(names) {
-            push_registry(value, found);
-        }
-        // Packages may also be listed on a page or in a folder.
-        for value in self.all(&["-f", "--find-links"]) {
-            if value.contains("://") {
-                push_registry(value, found);
-            }
-        }
-    }
-}
 
 pub(super) fn read(program: &str, words: &[String], depth: usize, found: &mut Vec<Step>) {
     if depth > MAX_DEPTH {
@@ -70,14 +22,16 @@ pub(super) fn read(program: &str, words: &[String], depth: usize, found: &mut Ve
         "uv" => uv(words, depth, found),
         "uvx" => run_python_package("uvx", words, found),
         "pipx" => pipx(words, found),
-        "poetry" | "pdm" | "pipenv" => python_project(words, depth, found),
+        "poetry" | "pdm" | "pipenv" => python_project(program, words, depth, found),
         "cargo" => cargo(words, found),
         "python" => {
             // `python -m pip install x`; before `-m` stand only options.
-            let options = words
-                .iter()
-                .take_while(|w| w.starts_with('-') && *w != "-m");
-            if let [m, module, rest @ ..] = &words[options.count()..]
+            let mut words = words;
+            while let Some(option) = words.first().filter(|w| w.starts_with('-') && *w != "-m") {
+                let taken = 1 + usize::from(matches!(option.as_str(), "-W" | "-X"));
+                words = words.get(taken..).unwrap_or_default();
+            }
+            if let [m, module, rest @ ..] = words
                 && m == "-m"
             {
                 read(&program_name(module), rest, depth + 1, found);
@@ -93,16 +47,23 @@ fn install<'a>(
     global: bool,
     found: &mut Vec<Step>,
 ) {
-    let packages: Vec<Requested> = specs
-        .into_iter()
-        .filter_map(|spec| {
-            let (name, origin) = origins::requested(ecosystem, spec);
-            // Which folder a relative path starts from is not known, and it is
-            // nearly always the project itself.
-            let local = matches!(&origin, Origin::Path(p) if !origins::is_absolute(p));
-            (!name.is_empty() && !local).then_some(Requested { name, origin })
-        })
-        .collect();
+    let packages = specs.into_iter().map(|spec| {
+        let (name, origin) = origins::requested(ecosystem, spec);
+        Requested { name, origin }
+    });
+    push_install(ecosystem, packages.collect(), global, found);
+}
+
+fn push_install(
+    ecosystem: Ecosystem,
+    mut packages: Vec<Requested>,
+    global: bool,
+    found: &mut Vec<Step>,
+) {
+    // Which folder a relative path starts from is not known, and it is nearly
+    // always the project itself.
+    let local = |o: &Origin| matches!(o, Origin::Path(p) if !origins::is_absolute(p));
+    packages.retain(|p| !p.name.is_empty() && !local(&p.origin));
     if !packages.is_empty() {
         found.push(Step::Install {
             ecosystem,
@@ -122,27 +83,6 @@ fn once(runner: &str, package: &str, found: &mut Vec<Step>) {
         package: package.to_owned(),
     });
 }
-
-const NODE_VALUES: [&str; 18] = [
-    "--prefix",
-    "-C",
-    "--cwd",
-    "--dir",
-    "--registry",
-    "--cache",
-    "--loglevel",
-    "--workspace",
-    "--filter",
-    "-F",
-    "--tag",
-    "--userconfig",
-    "--omit",
-    "--include",
-    "--location",
-    "--before",
-    "--install-strategy",
-    "--audit-level",
-];
 
 fn node(program: &str, words: &[String], found: &mut Vec<Step>) {
     let mut values = NODE_VALUES.to_vec();
@@ -168,7 +108,7 @@ fn node(program: &str, words: &[String], found: &mut Vec<Step>) {
     match verb.as_str() {
         "add" => install(Ecosystem::Npm, texts(rest), global, found),
         // `yarn install x` is not a thing; the others accept names here.
-        "install" | "i" | "in" if program != "yarn" => {
+        "install" | "i" | "in" | "it" if program != "yarn" => {
             install(Ecosystem::Npm, texts(rest), global, found);
         }
         "a" if program == "bun" => install(Ecosystem::Npm, texts(rest), global, found),
@@ -176,7 +116,11 @@ fn node(program: &str, words: &[String], found: &mut Vec<Step>) {
         "exec" | "x" | "dlx" if verb == "dlx" || matches!(program, "npm" | "bun") => {
             // Options after the verb belong to the runner, so parse again.
             let at = words.iter().position(|w| w == verb).unwrap_or_default();
-            run_node_package(&format!("{program} {verb}"), &words[at + 1..], found);
+            // pnpm takes `--package` before the verb.
+            let before = Args::parse(&words[..at], &["--package"]);
+            let before = before.all(&["--package"]).map(|p| format!("--package={p}"));
+            let words: Vec<String> = before.chain(words[at + 1..].iter().cloned()).collect();
+            run_node_package(&format!("{program} {verb}"), &words, found);
         }
         // `npm create vite` runs the package `create-vite`.
         "create" | "init" if !rest.is_empty() && !rest[0].starts_with('.') => {
@@ -220,6 +164,8 @@ fn run_node_package(runner: &str, words: &[String], found: &mut Vec<Step>) {
             ("--registry", "") => push_registry(words.next().unwrap_or_default(), found),
             ("--registry", value) => push_registry(value, found),
             ("-c" | "--call", _) => break,
+            ("-w", "") => _ = words.next(),
+            (option, "") if NODE_VALUES.contains(&option) => _ = words.next(),
             _ if word.starts_with('-') => {}
             _ => {
                 // Everything after the name belongs to the package. With
@@ -236,60 +182,20 @@ fn run_node_package(runner: &str, words: &[String], found: &mut Vec<Step>) {
     }
 }
 
-const PIP_VALUES: [&str; 42] = [
-    "-r",
-    "--requirement",
-    "--requirements",
-    "-c",
-    "--constraint",
-    "--constraints",
-    "--override",
-    "-t",
-    "--target",
-    "-i",
-    "--index-url",
-    "--extra-index-url",
-    "--index",
-    "--default-index",
-    "--index-strategy",
-    "-f",
-    "--find-links",
-    "-p",
-    "--python",
-    "--python-version",
-    "--python-platform",
-    "--platform",
-    "--implementation",
-    "--abi",
-    "--only-binary",
-    "--no-binary",
-    "--prefix",
-    "--proxy",
-    "--root",
-    "--src",
-    "--timeout",
-    "--retries",
-    "--trusted-host",
-    "--cert",
-    "--client-cert",
-    "--cache-dir",
-    "--log",
-    "--report",
-    "--progress-bar",
-    "--upgrade-strategy",
-    "--config-settings",
-    "--link-mode",
-];
-const PIP_REGISTRIES: [&str; 5] = [
-    "-i",
-    "--index-url",
-    "--extra-index-url",
-    "--index",
-    "--default-index",
-];
+/// `-qr file` is `-q -r file`; the other flags do not matter here.
+fn without_flags(word: &str) -> String {
+    let flags = word.strip_prefix('-').unwrap_or_default();
+    let plain = flags.trim_start_matches(['q', 'v', 'U', 'I']);
+    if plain.len() < flags.len() && matches!(plain, "r" | "c" | "i" | "f" | "t") {
+        format!("-{plain}")
+    } else {
+        word.to_owned()
+    }
+}
 
 fn pip(words: &[String], found: &mut Vec<Step>) {
-    let args = Args::parse(words, &PIP_VALUES);
+    let words: Vec<String> = words.iter().map(|w| without_flags(w)).collect();
+    let args = Args::parse(&words, &python_values(&[]));
     args.registries(&PIP_REGISTRIES, found);
     match args.plain.split_first() {
         // Whether a virtual environment is active cannot be seen here.
@@ -309,21 +215,26 @@ fn pip(words: &[String], found: &mut Vec<Step>) {
 }
 
 /// `add` and `run` of uv, Poetry, PDM and Pipenv.
-fn python_project(words: &[String], depth: usize, found: &mut Vec<Step>) {
+fn python_project(program: &str, words: &[String], depth: usize, found: &mut Vec<Step>) {
     let folder = ["-C", "--directory", "--project", "-P"];
     let words = without_options(words, &folder);
     let Some((verb, rest)) = words.split_first() else {
         return;
     };
     match verb.as_str() {
+        // The others only install what the project lists.
+        "install" if program != "pipenv" => {}
         "add" | "install" => {
-            let mut values = PIP_VALUES.to_vec();
-            values.extend(["--group", "-G", "--extra", "--extras", "-E", "--optional"]);
-            values.extend(["--source", "--package", "--rev", "--tag", "--branch"]);
-            values.extend([
+            let values = python_values(&[
+                "-G",
+                "--extras",
+                "-E",
+                "--optional",
+                "--source",
+                "--rev",
+                "--tag",
+                "--branch",
                 "--bounds",
-                "--project",
-                "--directory",
                 "--script",
                 "--marker",
             ]);
@@ -332,16 +243,19 @@ fn python_project(words: &[String], depth: usize, found: &mut Vec<Step>) {
             install(Ecosystem::Python, texts(&args.plain), false, found);
         }
         "run" => {
-            let args = Args::parse(rest, &["--with", "--python", "-p", "--extra", "--group"]);
+            // Options after the program belong to it.
+            let program = without_options(rest, &python_values(&WITH));
+            let options = &rest[..rest.len() - program.len()];
+            let args = Args::parse(options, &python_values(&WITH));
+            args.registries(&PIP_REGISTRIES, found);
             // `uv run --with x` adds a package for one run.
-            for package in args.all(&["--with"]).flat_map(|v| v.split(',')) {
+            for package in args.all(&WITH).flat_map(|v| v.split(',')) {
                 once("uv run --with", package, found);
             }
-            let program = rest.iter().position(|w| Some(w) == args.plain.first());
-            if let Some(at) = program {
-                let name = program_name(&rest[at]);
+            if let Some((name, rest)) = program.split_first() {
+                let name = program_name(name);
                 if matches!(name.as_str(), "pip" | "python") {
-                    read(&name, &rest[at + 1..], depth + 1, found);
+                    read(&name, rest, depth + 1, found);
                 }
             }
         }
@@ -354,11 +268,9 @@ fn uv(words: &[String], depth: usize, found: &mut Vec<Step>) {
     match words {
         [verb, rest @ ..] if verb == "pip" => pip(rest, found),
         [tool, verb, rest @ ..] if tool == "tool" && verb == "install" => {
-            let mut values = PIP_VALUES.to_vec();
-            values.push("--with");
-            let args = Args::parse(rest, &values);
+            let args = Args::parse(rest, &python_values(&WITH));
             args.registries(&PIP_REGISTRIES, found);
-            let with = args.all(&["--with"]);
+            let with = args.all(&WITH);
             install(
                 Ecosystem::Python,
                 texts(&args.plain).chain(with),
@@ -370,14 +282,13 @@ fn uv(words: &[String], depth: usize, found: &mut Vec<Step>) {
             run_python_package("uv tool run", rest, found);
         }
         // `uv install` does not exist.
-        [verb, ..] if verb != "install" => python_project(words, depth, found),
+        [verb, ..] if verb != "install" => python_project("uv", words, depth, found),
         _ => {}
     }
 }
 
 fn run_python_package(runner: &str, words: &[String], found: &mut Vec<Step>) {
-    let mut values = PIP_VALUES.to_vec();
-    values.extend(["--from", "--with", "--spec"]);
+    let values = python_values(&["--from", "--with", "-w", "--spec"]);
     // Options after the name belong to the program that is run.
     let options = words.len() - without_options(words, &values).len();
     let args = Args::parse(&words[..options], &values);
@@ -390,51 +301,31 @@ fn run_python_package(runner: &str, words: &[String], found: &mut Vec<Step>) {
             }
         }
     }
-    for package in args.all(&["--with"]).flat_map(|v| v.split(',')) {
+    for package in args.all(&WITH).flat_map(|v| v.split(',')) {
         once(runner, package, found);
     }
 }
 
 fn pipx(words: &[String], found: &mut Vec<Step>) {
     match words.split_first() {
-        Some((verb, rest)) if verb == "install" => {
+        Some((verb, rest)) if verb == "install" || verb == "inject" => {
             let mut values = PIP_VALUES.to_vec();
             values.extend(["--suffix", "--pip-args"]);
             let args = Args::parse(rest, &values);
             args.registries(&PIP_REGISTRIES, found);
-            install(Ecosystem::Python, texts(&args.plain), true, found);
+            // `inject app x` puts `x` next to an installed `app`.
+            let known = usize::from(verb == "inject");
+            install(
+                Ecosystem::Python,
+                texts(&args.plain).skip(known),
+                true,
+                found,
+            );
         }
         Some((verb, rest)) if verb == "run" => run_python_package("pipx run", rest, found),
         _ => {}
     }
 }
-
-const CARGO_VALUES: [&str; 24] = [
-    "--git",
-    "--branch",
-    "--tag",
-    "--rev",
-    "--path",
-    "--features",
-    "-F",
-    "--version",
-    "--vers",
-    "--registry",
-    "--index",
-    "-p",
-    "--package",
-    "--manifest-path",
-    "--rename",
-    "--root",
-    "--target",
-    "--target-dir",
-    "--bin",
-    "--profile",
-    "-j",
-    "--jobs",
-    "--config",
-    "--color",
-];
 
 fn cargo(words: &[String], found: &mut Vec<Step>) {
     // `cargo +nightly install x`
@@ -453,7 +344,11 @@ fn cargo(words: &[String], found: &mut Vec<Step>) {
     args.registries(&["--registry", "--index"], found);
     let global = verb != "add";
     if let Some(path) = args.all(&["--path"]).next() {
-        return install(Ecosystem::Cargo, [path], global, found);
+        let path = Requested {
+            name: path.to_owned(),
+            origin: Origin::Path(path.to_owned()),
+        };
+        return push_install(Ecosystem::Cargo, vec![path], global, found);
     }
     let Some(url) = args.all(&["--git"]).next() else {
         return install(Ecosystem::Cargo, texts(&args.plain), global, found);
@@ -463,9 +358,5 @@ fn cargo(words: &[String], found: &mut Vec<Step>) {
         name: name.to_owned(),
         origin: Origin::Git(url.to_owned()),
     };
-    found.push(Step::Install {
-        ecosystem: Ecosystem::Cargo,
-        packages: vec![requested],
-        global,
-    });
+    push_install(Ecosystem::Cargo, vec![requested], global, found);
 }

@@ -20,7 +20,7 @@
 | Undo what an agent did, untracked files included | `guard` + `restore` |
 | Try several models on one task and keep the best | `race`, `compare`, `adopt` |
 
-> **Status: experimental (0.6.0).** Tested on Windows and Linux; macOS is unverified. It is not a backup or a sandbox, so keep normal backups.
+> **Status: experimental (0.6.1).** Tested on Windows and Linux; macOS is unverified. It is not a backup or a sandbox, so keep normal backups.
 
 ## Install
 
@@ -72,7 +72,7 @@ saw-my-agent restore <id> --apply    # takes a safety snapshot, then restores
 - It tells you afterwards: an install script has already run, and `restore` cannot take back stolen credentials. To stop bad packages before they install, use a tool such as [Safe Chain](https://github.com/AikidoSec/safe-chain), [Supply Chain Firewall](https://github.com/DataDog/supply-chain-firewall) or [Socket Firewall](https://github.com/SocketDev/sfw-free).
 - npm, Python (pip, uv) and Cargo are read. Lockfiles of pnpm, yarn, bun and Poetry are not, and the report says so.
 - Use `guard`: without it only the commands are known, not what was really installed.
-- Commands are read, not run: variables, script files and code inside a heredoc are not followed. npm `overrides` are not read.
+- Commands are read, not run: variables, script files and code inside a heredoc are not followed. npm `overrides` are not read. Files inside `node_modules` or a virtual environment are counted, not read.
 - Findings hide passwords and tokens in addresses. The recorded call below a finding is shown as it was, like everywhere in `activity`.
 
 ## Supported agents

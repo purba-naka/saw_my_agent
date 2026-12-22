@@ -13,6 +13,9 @@ pub(super) fn pipelines(text: &str, literal: bool) -> Vec<Vec<Vec<String>>> {
     lexer.done
 }
 
+/// Longer words are not checked for being a variable name.
+const MAX_NAME: usize = 200;
+
 #[derive(Default)]
 struct Lexer {
     chars: Vec<char>,
@@ -29,6 +32,10 @@ struct Lexer {
     skip_word: bool,
     /// Ends of here-documents that start on the next line.
     heredocs: Vec<String>,
+    /// Nothing but blanks since a `|`.
+    after_pipe: bool,
+    /// Open braces of `@{ … }` and `${ … }`, which hold data, not commands.
+    data_braces: usize,
 }
 
 impl Lexer {
@@ -50,21 +57,18 @@ impl Lexer {
         while let Some(c) = self.peek(0) {
             let start = self.word.is_none();
             match c {
-                '@' if start && (self.starts_with("@'\n") || self.starts_with("@\"\n")) => {
-                    self.here_string();
-                    continue;
-                }
+                '@' if start && self.here_string() => continue,
                 '\'' | '"' => {
                     self.quoted(c);
                     continue;
                 }
-                // Continued on the next line; otherwise both are ordinary,
-                // so that `C:\dir` survives.
-                '\\' | '`' if self.peek(1) == Some('\n') => {
+                // Continued on the next line; otherwise it is ordinary, so
+                // that `C:\dir` survives.
+                c if c == self.escape() && self.peek(1) == Some('\n') => {
                     self.end_word();
                     self.at += 1;
                 }
-                '\\' | '`' if self.starts_with_newline_after_cr() => {
+                c if c == self.escape() && self.starts_with_newline_after_cr() => {
                     self.end_word();
                     self.at += 2;
                 }
@@ -74,10 +78,25 @@ impl Lexer {
                     let quote = self.peek(0).unwrap_or('\'');
                     self.push(quote);
                 }
+                '$' if self.arithmetic() => continue,
                 // `OUT=$(npm install x)`: what is inside is a command.
                 '$' if self.peek(1) == Some('(') && self.after_assignment() => {
                     self.word = None;
                     self.end_pipeline();
+                    self.at += 1;
+                }
+                // `$out=npm install x`
+                '=' if self.literal && self.after_variable() => {
+                    self.end_word();
+                    self.push('=');
+                    self.end_word();
+                }
+                '{' if self.literal => self.open_brace(),
+                '}' if self.literal => self.close_brace(),
+                '<' if self.literal && self.peek(1) == Some('#') => {
+                    while self.peek(0).is_some() && !self.starts_with("#>") {
+                        self.at += 1;
+                    }
                     self.at += 1;
                 }
                 '#' if start => {
@@ -86,7 +105,11 @@ impl Lexer {
                     }
                 }
                 '\n' => {
-                    self.end_pipeline();
+                    self.end_command();
+                    // `curl … |` goes on behind the line end.
+                    if !self.after_pipe {
+                        self.end_pipeline();
+                    }
                     self.at += 1;
                     self.skip_heredocs();
                     continue;
@@ -98,7 +121,10 @@ impl Lexer {
                     self.end_pipeline();
                     self.at += 1;
                 }
-                '|' => self.end_command(),
+                '|' => {
+                    self.end_command();
+                    self.after_pipe = true;
+                }
                 '<' | '>' if self.peek(1) != Some('(') => {
                     self.redirection(c);
                     continue;
@@ -111,14 +137,57 @@ impl Lexer {
         self.end_pipeline();
     }
 
+    /// The character that takes the meaning from the next one.
+    fn escape(&self) -> char {
+        if self.literal { '`' } else { '\\' }
+    }
+
     fn after_assignment(&self) -> bool {
         let word = self.word.as_ref().and_then(|w| w.strip_suffix('='));
         let name = |c: char| c.is_ascii_alphanumeric() || c == '_';
-        word.is_some_and(|w| !w.is_empty() && w.chars().all(name))
+        word.is_some_and(|w| (1..=MAX_NAME).contains(&w.len()) && w.chars().all(name))
+    }
+
+    /// Whether the command so far is only `$name` or `$env:NAME`.
+    fn after_variable(&self) -> bool {
+        let word = self.word.as_ref().and_then(|w| w.strip_prefix('$'));
+        let name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | ':');
+        self.command.is_empty()
+            && word.is_some_and(|w| (1..=MAX_NAME).contains(&w.len()) && w.chars().all(name))
+    }
+
+    /// PowerShell's `{npm install x}` needs no blanks around the braces.
+    fn open_brace(&mut self) {
+        let data = |w: &String| w.ends_with(['$', '@']);
+        if self.data_braces > 0 || self.word.as_ref().is_some_and(data) {
+            self.data_braces += 1;
+            self.push('{');
+        } else {
+            self.end_pipeline();
+        }
+    }
+
+    fn close_brace(&mut self) {
+        if self.data_braces > 0 {
+            self.data_braces -= 1;
+            self.push('}');
+        } else {
+            self.end_pipeline();
+        }
     }
 
     fn starts_with_newline_after_cr(&self) -> bool {
         self.peek(1) == Some('\r') && self.peek(2) == Some('\n')
+    }
+
+    /// Adds the next `count` characters to the word as they are.
+    fn copy(&mut self, count: usize) {
+        for _ in 0..count {
+            if let Some(c) = self.peek(0) {
+                self.push(c);
+                self.at += 1;
+            }
+        }
     }
 
     fn quoted(&mut self, quote: char) {
@@ -126,14 +195,19 @@ impl Lexer {
         self.was_quoted = true;
         self.at += 1;
         while let Some(c) = self.peek(0) {
-            if let Some(next @ ('"' | '\\')) = self.peek(1)
-                && c == '\\'
-                && quote == '"'
-                && !self.literal
-            {
-                self.push(next);
-                self.at += 2;
-                continue;
+            if quote == '"' {
+                let escape = self.escape();
+                if let Some(next) = self.peek(1).filter(|&n| n == '"' || n == escape)
+                    && c == escape
+                {
+                    self.push(next);
+                    self.at += 2;
+                    continue;
+                }
+                if self.starts_with("$(") {
+                    self.substitution();
+                    continue;
+                }
             }
             self.at += 1;
             if c == quote {
@@ -143,19 +217,103 @@ impl Lexer {
         }
     }
 
-    /// PowerShell's `@'` … `'@`: one word, whatever is in it.
-    fn here_string(&mut self) {
-        let quote = self.peek(1).unwrap_or('\'');
-        self.at += 3;
+    /// `$( … )` in double quotes has quotes of its own, and maybe a
+    /// here-document: `git commit -m "$(cat <<'EOF' …)"`. Its text stays in the
+    /// word, without the here-document.
+    fn substitution(&mut self) {
+        if self.arithmetic() {
+            return;
+        }
+        self.copy(2);
+        // What closes each level that is open.
+        let mut open = vec![')'];
+        while let (Some(&close), Some(c)) = (open.last(), self.peek(0)) {
+            let code = close == ')';
+            match c {
+                '\\' if !self.literal => self.copy(2),
+                '$' if self.arithmetic() => {}
+                '$' if self.peek(1) == Some('(') => {
+                    self.copy(2);
+                    open.push(')');
+                }
+                _ if c == close => {
+                    self.copy(1);
+                    open.pop();
+                }
+                '(' if code => {
+                    self.copy(1);
+                    open.push(')');
+                }
+                '"' => {
+                    self.copy(1);
+                    open.push('"');
+                }
+                '\'' if code => {
+                    self.copy(1);
+                    while self.peek(0).is_some_and(|c| c != '\'') {
+                        self.copy(1);
+                    }
+                    self.copy(1);
+                }
+                '<' if code && !self.literal && self.starts_heredoc() => {
+                    self.at += 2;
+                    self.heredoc_end();
+                }
+                '\n' if code => {
+                    self.copy(1);
+                    self.skip_heredocs();
+                }
+                _ => self.copy(1),
+            }
+        }
+    }
+
+    /// Copies `$((1 << 4))`, where `<<` starts no here-document.
+    fn arithmetic(&mut self) -> bool {
+        if self.literal || !self.starts_with("$((") {
+            return false;
+        }
+        self.copy(3);
+        let mut open = 2;
+        while let Some(c) = self.peek(0).filter(|_| open > 0) {
+            open += match c {
+                '(' => 1,
+                ')' => -1,
+                _ => 0,
+            };
+            self.copy(1);
+        }
+        true
+    }
+
+    fn starts_heredoc(&self) -> bool {
+        self.starts_with("<<") && !self.starts_with("<<<")
+    }
+
+    /// PowerShell's `@'` … `'@`: one word, whatever is in it. `false` when
+    /// none starts here.
+    fn here_string(&mut self) -> bool {
+        let Some(quote @ ('\'' | '"')) = self.peek(1) else {
+            return false;
+        };
+        let mut text = 2;
+        while matches!(self.peek(text), Some(' ' | '\t' | '\r')) {
+            text += 1;
+        }
+        if self.peek(text) != Some('\n') {
+            return false;
+        }
+        // The line end stays: it may be the one before `'@`.
+        self.at += text;
         self.word.get_or_insert_default();
         while let Some(c) = self.peek(0) {
             if c == '\n' && self.peek(1) == Some(quote) && self.peek(2) == Some('@') {
                 self.at += 3;
-                return;
+                break;
             }
-            self.push(c);
-            self.at += 1;
+            self.copy(1);
         }
+        true
     }
 
     fn redirection(&mut self, c: char) {
@@ -168,7 +326,7 @@ impl Lexer {
             self.word = None;
         }
         self.end_word();
-        if self.starts_with("<<") && !self.starts_with("<<<") {
+        if self.starts_heredoc() {
             self.at += 2;
             self.heredoc_end();
             return;
@@ -265,11 +423,13 @@ impl Lexer {
         words.retain(|w| !w.is_empty());
         if !words.is_empty() {
             self.pipeline.push(words);
+            self.after_pipe = false;
         }
     }
 
     fn end_pipeline(&mut self) {
         self.end_command();
+        self.after_pipe = false;
         if !self.pipeline.is_empty() {
             self.done.push(std::mem::take(&mut self.pipeline));
         }

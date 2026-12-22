@@ -1,10 +1,10 @@
 //! The rules: which steps and changes are worth a user's attention, and what
 //! to say about them. Texts state what was seen, not what it means.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
-use super::origins::{leaves_project, masked};
-use super::{Finding, FindingKind, Level, Origin};
+use super::origins::{leaves_project, masked, masked_address};
+use super::{Finding, FindingKind, Level, Origin, manifests};
 use crate::activity::Entry;
 use crate::insights::{TouchedFile, one_line};
 
@@ -35,7 +35,7 @@ pub(super) fn unusual(origin: &Origin) -> Option<String> {
         Origin::Path(path) if leaves_project(path) => ("a folder outside the project", path),
         Origin::Registry | Origin::Path(_) | Origin::Unknown => return None,
     };
-    Some(format!("{what}: {}", shown(address)))
+    Some(format!("{what}: {}", one_line(&masked_address(address))))
 }
 
 pub(super) const CHECK_ORIGIN: &str =
@@ -50,7 +50,7 @@ pub(super) fn unique(items: impl Iterator<Item = String>) -> Vec<String> {
 }
 
 pub(super) fn registry_finding(url: &str, calls: Vec<usize>, paths: Vec<String>) -> Finding {
-    let url = shown(url);
+    let url = one_line(&masked_address(url));
     Finding {
         level: Level::Check,
         kind: FindingKind::Registry,
@@ -99,6 +99,8 @@ fn sets_registry(path: &str) -> bool {
 
 /// `entries` are the session's: an edit that was refused changed nothing.
 pub(super) fn from_files(files: &[TouchedFile], entries: &[Entry]) -> Vec<Finding> {
+    // Packages come with editor settings and workflows of their own.
+    let files = files.iter().filter(|f| !manifests::is_installed(&f.path));
     let worked = |call: &usize| entries.get(*call).is_some_and(|e| e.ok == Some(true));
     let done = |f: &&TouchedFile| f.changed || f.edit_calls.iter().any(worked);
     let finding = |files: &[&TouchedFile], level, kind, text: &str, advice| {
@@ -114,13 +116,11 @@ pub(super) fn from_files(files: &[TouchedFile], entries: &[Entry]) -> Vec<Findin
         })
     };
     let (auto, tried): (Vec<_>, Vec<_>) = files
-        .iter()
+        .clone()
         .filter(|f| runs_by_itself(&f.path))
         .partition(done);
-    let (registry, tried_registry): (Vec<_>, Vec<_>) = files
-        .iter()
-        .filter(|f| sets_registry(&f.path))
-        .partition(done);
+    let (registry, tried_registry): (Vec<_>, Vec<_>) =
+        files.filter(|f| sets_registry(&f.path)).partition(done);
     let found = [
         finding(
             &auto,
@@ -170,24 +170,30 @@ pub(super) fn tell_failures(finding: &mut Finding, entries: &[Entry]) {
     let failed = |&i: &usize| entries.get(i).is_some_and(|e| e.ok == Some(false));
     let count = finding.calls.iter().filter(|i| failed(i)).count();
     if count > 0 && count == finding.calls.len() {
-        finding.text.push_str(" (the command failed)");
+        finding.text.push_str(" (the command ended with an error)");
     }
 }
 
 /// The same statement from several places becomes one.
 pub(super) fn merged(findings: Vec<Finding>) -> Vec<Finding> {
     let mut found: Vec<Finding> = Vec::new();
+    let mut known = HashMap::new();
     for f in findings {
-        let same = |known: &&mut Finding| {
-            (known.level, known.kind) == (f.level, f.kind) && known.text == f.text
-        };
-        match found.iter_mut().find(same) {
-            Some(known) => {
-                known.calls = in_order([known.calls.as_slice(), &f.calls].concat());
-                known.paths = unique(known.paths.drain(..).chain(f.paths));
+        match known.get(&(f.level, f.kind, f.text.clone())) {
+            Some(&at) => {
+                let same: &mut Finding = &mut found[at];
+                same.calls.extend(f.calls);
+                same.paths.extend(f.paths);
             }
-            None => found.push(f),
+            None => {
+                known.insert((f.level, f.kind, f.text.clone()), found.len());
+                found.push(f);
+            }
         }
+    }
+    for f in &mut found {
+        f.calls = in_order(std::mem::take(&mut f.calls));
+        f.paths = unique(std::mem::take(&mut f.paths).into_iter());
     }
     found
 }

@@ -101,7 +101,7 @@ fn install_requests(context: &Context, differences: &[Difference]) -> Vec<Findin
                 continue;
             };
             // Without a name the address is all there is to say.
-            let name = match p.name.contains('/') {
+            let name = match p.name.contains('/') && !p.name.starts_with('@') {
                 true => "a package".to_owned(),
                 false => shown(&p.name),
             };
@@ -182,9 +182,11 @@ fn run_once(context: &Context) -> Vec<Finding> {
         if in_checkout(context, &origin) {
             continue;
         }
-        if let Some(origin) = unusual(&origin)
-            .filter(|_| !matches!(&origin, Origin::Path(p) if !origins::is_absolute(p)))
-        {
+        // `npx ./tool.js` downloads nothing.
+        if matches!(&origin, Origin::Path(p) if !origins::is_absolute(p)) {
+            continue;
+        }
+        if let Some(origin) = unusual(&origin) {
             found.push(Finding {
                 level: Level::Check,
                 kind: FindingKind::PackageOrigin,

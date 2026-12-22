@@ -1,6 +1,7 @@
 //! Line scans for the TOML files package managers write. Not a TOML parser:
 //! only the layouts of `Cargo.lock`, `uv.lock` and dependency tables.
 
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 /// One `[[package]]` of `Cargo.lock` or `uv.lock`.
@@ -75,7 +76,9 @@ fn first_word(text: &str) -> String {
     text.split(' ').next().unwrap_or_default().to_owned()
 }
 
-const MAX_TABLE_NAME: usize = 1000;
+const MAX_TABLE_NAME: usize = 300;
+/// Deeper keys belong to no dependency table.
+const MAX_DEPTH: usize = 8;
 
 /// `(table, key, value)` for every `key = value` line; the value of an array
 /// or inline table that spans lines is joined.
@@ -109,6 +112,61 @@ pub(super) fn entries(text: &str) -> Vec<(Rc<str>, String, String)> {
         }
         found.push((Rc::clone(&table), key.trim().to_owned(), value));
     }
+    found
+}
+
+/// The parts of `target.'cfg(a.b)'.dependencies`, quotes kept.
+fn segments(key: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    let mut start = 0;
+    scan(key, |at, c, quote| {
+        if c == '.' && quote.is_none() {
+            found.push(key[start..at].trim());
+            start = at + 1;
+        }
+    });
+    found.push(key[start..].trim());
+    found.retain(|s| !s.is_empty());
+    found
+}
+
+/// Like `entries`, but whatever spelling a dependency has, it is one entry of
+/// the table that lists it: `[dependencies.x]` with `git = "…"`, `x.git = "…"`
+/// and `dependencies.x = { git = "…" }` all give
+/// `("dependencies", "x", "{ git = \"…\" }")`.
+pub(super) fn dependencies(
+    text: &str,
+    is_list: impl Fn(&[&str]) -> bool,
+) -> Vec<(String, String, String)> {
+    let entries = entries(text);
+    let mut found = Vec::new();
+    let mut spread: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut current: Option<(&Rc<str>, Vec<&str>)> = None;
+    for (table, key, value) in &entries {
+        let parts = match current.take() {
+            Some((known, parts)) if Rc::ptr_eq(known, table) => parts,
+            _ => segments(table),
+        };
+        let path = [parts.as_slice(), &segments(key)].concat();
+        current = Some((table, parts));
+        let cut = (1..path.len())
+            .filter(|_| path.len() <= MAX_DEPTH)
+            .find(|&cut| is_list(&path[..cut]));
+        let Some(cut) = cut else {
+            found.push((table.to_string(), key.clone(), value.clone()));
+            continue;
+        };
+        let (list, name) = (path[..cut].join("."), unquote(path[cut]).to_owned());
+        let field = path[cut + 1..].join(".");
+        if field.is_empty() {
+            found.push((list, name, value.clone()));
+        } else {
+            let fields = spread.entry((list, name)).or_default();
+            fields.push_str(&format!("{field} = {value}, "));
+        }
+    }
+    let spread = spread.into_iter();
+    found.extend(spread.map(|((list, name), fields)| (list, name, format!("{{ {fields} }}"))));
     found
 }
 

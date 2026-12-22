@@ -4,11 +4,11 @@ use super::super::commands::{Step, steps};
 use super::super::origins::{Ecosystem, Origin};
 
 /// `npm:left-pad,esbuild` for an install, `once:tsc`, `pipe`, `registry:url`.
-fn read(command: &str) -> Vec<String> {
+pub(super) fn read(command: &str) -> Vec<String> {
     read_as(command, false)
 }
 
-fn read_as(command: &str, powershell: bool) -> Vec<String> {
+pub(super) fn read_as(command: &str, powershell: bool) -> Vec<String> {
     let show = |step| match step {
         Step::Install {
             ecosystem,
@@ -313,6 +313,15 @@ fn hostile_commands_end_quickly() {
         "npm i a@npm:".repeat(long / 12),
         format!("npm i {}", "a@npm:".repeat(long / 6)),
         "é$(`|".repeat(long / 6),
+        "\"$(".repeat(long / 3),
+        "\"$((".repeat(long / 4),
+        "\"$(<<a\n".repeat(long / 7),
+        "a=\"$(".repeat(long / 5),
+        "iex (".repeat(long / 5),
+        "$a=@{".repeat(long / 5),
+        "@' ".repeat(long / 3),
+        "<# ".repeat(long / 3),
+        format!("{}{}", "a".repeat(long / 2), "=$(".repeat(long / 6)),
     ] {
         for powershell in [false, true] {
             steps(&command, powershell);

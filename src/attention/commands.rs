@@ -50,6 +50,11 @@ fn collect(command: &str, powershell: bool, depth: usize, found: &mut Vec<Step>)
         }
         for words in &pipeline {
             environment_registries(words, found);
+            for script in words.iter().filter_map(|w| assigned_output(w)) {
+                if depth < MAX_NESTING {
+                    collect(script, powershell, depth + 1, found);
+                }
+            }
             let words = without_wrappers(words);
             let Some((program, args)) = words.split_first() else {
                 continue;
@@ -60,6 +65,10 @@ fn collect(command: &str, powershell: bool, depth: usize, found: &mut Vec<Step>)
                     let windows = matches!(program.as_str(), "powershell" | "pwsh" | "cmd");
                     collect(&script, windows, depth + 1, found);
                 }
+            } else if matches!(program.as_str(), "iex" | "eval") {
+                if depth < MAX_NESTING {
+                    collect(&args.join(" "), program == "iex", depth + 1, found);
+                }
             } else {
                 managers::read(&program, args, 0, found);
             }
@@ -69,6 +78,8 @@ fn collect(command: &str, powershell: bool, depth: usize, found: &mut Vec<Step>)
 
 /// `C:\tools\npm.cmd` -> `npm`; PowerShell's long names become their aliases.
 pub(super) fn program_name(word: &str) -> String {
+    // `$out = (npm install x)`
+    let word = word.trim_start_matches('(');
     let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
     let name = name.to_ascii_lowercase();
     let name = [".exe", ".cmd", ".bat", ".ps1"]
@@ -88,10 +99,22 @@ pub(super) fn program_name(word: &str) -> String {
     .to_owned()
 }
 
+/// The command in `OUT="$(npm install x)"`.
+fn assigned_output(word: &str) -> Option<&str> {
+    let (_, value) = assignment(word)?;
+    value.strip_prefix("$(")?.strip_suffix(')')
+}
+
+/// PowerShell does not care about case here.
+fn environment_name(name: &str) -> Option<&str> {
+    let prefix = name.get(..5)?;
+    prefix.eq_ignore_ascii_case("$env:").then(|| &name[5..])
+}
+
 /// `NAME=value` or PowerShell's `$env:NAME=value`.
 fn assignment(word: &str) -> Option<(&str, &str)> {
     let (name, value) = word.split_once('=')?;
-    let name = name.strip_prefix("$env:").unwrap_or(name);
+    let name = environment_name(name).unwrap_or(name);
     let valid = |c: char| c.is_ascii_alphanumeric() || c == '_';
     (!name.is_empty() && name.chars().all(valid)).then_some((name, value))
 }
@@ -129,7 +152,11 @@ fn without_wrappers(words: &[String]) -> &[String] {
                 let after = without_options(&rest[1..], &["-k", "-s"]);
                 after.get(1..).unwrap_or_default()
             }
-            "env" | "time" | "command" | "nohup" | "exec" | "wsl" | "corepack" | "winpty" => {
+            "wsl" => without_options(
+                &rest[1..],
+                &["-d", "--distribution", "-u", "--user", "--cd"],
+            ),
+            "env" | "time" | "command" | "nohup" | "exec" | "corepack" | "winpty" => {
                 without_options(&rest[1..], &["-u"])
             }
             "then" | "do" | "else" | "if" | "elif" | "while" | "until" | "!" | "try" => &rest[1..],
@@ -143,21 +170,33 @@ fn without_wrappers(words: &[String]) -> &[String] {
 fn inline_script(args: &[String]) -> Option<String> {
     let at = args.iter().position(|a| {
         let a = a.to_ascii_lowercase();
-        let short = a.starts_with('-') && !a.starts_with("--") && a.len() <= 4 && a.ends_with('c');
+        let flags = a.strip_prefix('-').and_then(|a| a.strip_suffix('c'));
+        // `-lc`, `-euxc`, but not PowerShell's `-exec`.
+        let short =
+            flags.is_some_and(|f| f.chars().all(|c| "abefhiklmnpuvx".contains(c)) && f != "exe");
         short || matches!(a.as_str(), "/c" | "//c" | "-command")
     })?;
     let script = args[at + 1..].join(" ");
     (!script.is_empty()).then_some(script)
 }
 
-/// Whether `text` starts by running a downloader in a substitution.
+fn is_downloader(word: Option<&str>) -> bool {
+    word.is_some_and(|w| DOWNLOADERS.contains(&program_name(w).as_str()))
+}
+
+/// Whether `text` starts by running a downloader in a substitution, so that
+/// its output is what runs. In `(curl …)` it is not.
 fn starts_with_download(text: &str) -> bool {
-    let text = text.trim_start().to_ascii_lowercase();
-    let inner = ["$(", "<(", "`", "("]
-        .iter()
-        .find_map(|p| text.strip_prefix(p));
-    let program = inner.and_then(|t| t.split_whitespace().next());
-    program.is_some_and(|p| DOWNLOADERS.contains(&program_name(p).as_str()))
+    let text = text.trim_start();
+    let inner = ["$(", "<(", "`"].iter().find_map(|p| text.strip_prefix(p));
+    is_downloader(inner.and_then(|t| t.split_whitespace().next()))
+}
+
+/// Whether PowerShell code (in lower case) downloads something in brackets:
+/// `((irm …).content)`, `"& { $(irm …) }"`.
+fn downloads_in_brackets(text: &str) -> bool {
+    let mut inner = text.split('(').skip(1);
+    text.contains(".downloadstring(") || inner.any(|t| is_downloader(t.split_whitespace().next()))
 }
 
 /// Whether an interpreter behind a pipe runs what comes through it, and not
@@ -199,21 +238,13 @@ fn runs_a_download(pipeline: &[Vec<String>]) -> bool {
         if (runs || program == "iex") && downloaded && reads_script_from_pipe(program, args) {
             return true;
         }
-        let nested = match args.first() {
-            Some(first) if EVALUATORS.contains(&program) => {
-                let joined = args.join(" ");
-                starts_with_download(&joined)
-                    || starts_with_download(first)
-                    || (program == "iex"
-                        && (text.contains("downloadstring(")
-                            || text.contains("$(irm ")
-                            || text.contains("$(iwr ")))
-            }
-            Some(_) if SHELLS.contains(&program) => {
-                starts_with_download(&args.join(" "))
-                    || inline_script(args).is_some_and(|s| starts_with_download(&s))
-            }
-            _ => false,
+        let nested = if program == "iex" || text.contains("[scriptblock]::create(") {
+            downloads_in_brackets(&text)
+        } else if runs || EVALUATORS.contains(&program) {
+            starts_with_download(&without_options(args, &[]).join(" "))
+                || (runs && inline_script(args).is_some_and(|s| starts_with_download(&s)))
+        } else {
+            false
         };
         if nested {
             return true;
@@ -249,7 +280,7 @@ fn environment_registries(words: &[String], found: &mut Vec<Step>) {
     // `$env:NAME = "value"`
     if let [name, equals, value, ..] = words
         && equals == "="
-        && let Some(name) = name.strip_prefix("$env:")
+        && let Some(name) = environment_name(name)
     {
         push(name, value);
     }

@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
+use super::declared::{cargo_toml, pyproject, requirements};
+use super::findings::unusual;
 use super::origins::{self, Ecosystem, Origin};
 use super::toml;
 
@@ -24,9 +26,11 @@ pub(super) struct Manifest {
     ecosystem: Ecosystem,
     lock: bool,
     packages: Vec<Package>,
+    /// Members of the project itself that a lockfile lists.
+    own: Vec<String>,
     /// Scripts npm runs by itself on install.
     scripts: BTreeMap<String, String>,
-    registries: BTreeSet<String>,
+    pub registries: BTreeSet<String>,
 }
 
 /// What a new version of a file adds.
@@ -42,6 +46,10 @@ pub(super) struct Difference {
     pub updated: Vec<Package>,
     pub scripts: Vec<(String, String)>,
     pub registries: Vec<String>,
+    /// Names the old content had.
+    pub before: BTreeSet<String>,
+    /// Every name in a lockfile, and whether it comes from an unusual place.
+    pub locked: BTreeMap<String, bool>,
     /// All that the new content holds, to see whether a later change set took
     /// something back.
     pub scripts_now: BTreeMap<String, String>,
@@ -57,11 +65,15 @@ pub(super) enum Kind {
     UvLock,
     PyProject,
     Requirements,
-    /// Lists packages, but in a format that is not read.
+    /// Lists packages or registries, but in a format that is not read.
     Unread,
 }
 
 impl Kind {
+    pub fn is_lock(self) -> bool {
+        matches!(self, Kind::PackageLock | Kind::CargoLock | Kind::UvLock)
+    }
+
     pub fn ecosystem(self) -> Option<Ecosystem> {
         match self {
             Kind::PackageJson | Kind::PackageLock => Some(Ecosystem::Npm),
@@ -83,10 +95,17 @@ pub(super) fn kind(path: &str) -> Option<Kind> {
         "pyproject.toml" => Kind::PyProject,
         "pnpm-lock.yaml" | "yarn.lock" | "bun.lock" | "bun.lockb" | "poetry.lock" | "pdm.lock"
         | "Pipfile" | "Pipfile.lock" | "go.mod" | "go.sum" | "Gemfile" | "Gemfile.lock"
-        | "composer.json" | "composer.lock" => Kind::Unread,
+        | "composer.json" | "composer.lock" | "setup.py" | "setup.cfg" | "uv.toml" => Kind::Unread,
         _ if requirements_file(path, name) => Kind::Requirements,
         _ => return None,
     })
+}
+
+/// In a folder that package managers fill: what is in there belongs to the
+/// packages, not to the project.
+pub(super) fn is_installed(path: &str) -> bool {
+    let mut parts = path.split(['/', '\\']);
+    parts.any(|p| matches!(p, "node_modules" | ".venv" | "site-packages"))
 }
 
 /// `requirements-dev.txt`, `dev-requirements.in`, `requirements/dev.txt`.
@@ -153,13 +172,23 @@ pub(super) fn compare(path: &str, old: Option<&Manifest>, new: &Manifest) -> Dif
         .iter()
         .map(|p| (key(new.ecosystem, &p.name), &p.version, &p.origin))
         .collect();
-    let changed = new
-        .packages
-        .iter()
-        .filter(|p| !known.contains(&(key(new.ecosystem, &p.name), &p.version, &p.origin)))
-        .cloned()
-        .map(|p| from_top(path, p));
+    let is_known = |p: &Package| {
+        let from = |origin| known.contains(&(key(new.ecosystem, &p.name), &p.version, origin));
+        // npm sometimes writes an origin it had left out.
+        from(&p.origin) || (p.origin == Origin::Registry && from(&Origin::Unknown))
+    };
+    let changed = new.packages.iter().filter(|p| !is_known(p)).cloned();
+    let changed = changed.map(|p| from_top(path, p));
     let (updated, added) = changed.partition(|p| names.contains(&key(new.ecosystem, &p.name)));
+    let mut locked: BTreeMap<String, bool> = BTreeMap::new();
+    if new.lock {
+        let own = new.own.iter().map(|name| (name, false));
+        let packages = new.packages.iter();
+        let packages = packages.map(|p| (&p.name, unusual(&p.origin).is_some()));
+        for (name, elsewhere) in own.chain(packages) {
+            *locked.entry(key(new.ecosystem, name)).or_default() |= elsewhere;
+        }
+    }
     let scripts = new
         .scripts
         .iter()
@@ -181,22 +210,25 @@ pub(super) fn compare(path: &str, old: Option<&Manifest>, new: &Manifest) -> Dif
         updated,
         scripts,
         registries,
+        before: names,
+        locked,
         scripts_now: new.scripts.clone(),
         registries_now: new.registries.clone(),
     }
 }
 
-fn manifest(ecosystem: Ecosystem, packages: Vec<Package>) -> Manifest {
+pub(super) fn manifest(ecosystem: Ecosystem, packages: Vec<Package>) -> Manifest {
     Manifest {
         ecosystem,
         lock: false,
         packages,
+        own: Vec::new(),
         scripts: BTreeMap::new(),
         registries: BTreeSet::new(),
     }
 }
 
-fn wanted(name: &str, version: Option<&str>, origin: Origin) -> Package {
+pub(super) fn wanted(name: &str, version: Option<&str>, origin: Origin) -> Package {
     Package {
         name: name.to_owned(),
         version: version.map(str::to_owned),
@@ -257,11 +289,13 @@ fn package_lock(v: &Value) -> Option<Manifest> {
         .flat_map(|table| table.keys().map(String::as_str))
         .collect();
     let mut packages = Vec::new();
+    let mut own = Vec::new();
     for (at, e) in entries {
         let Some((parent, folder)) = at.rsplit_once(FOLDER) else {
             continue;
         };
         if e["link"] == true {
+            own.push(folder.to_owned());
             continue;
         }
         // Present when installed under another name.
@@ -273,11 +307,12 @@ fn package_lock(v: &Value) -> Option<Manifest> {
                 .as_str()
                 .map_or(Origin::Unknown, |url| origins::npm_resolved(name, url)),
             install_script: e["hasInstallScript"] == true,
-            direct: parent.is_empty() && direct.contains(folder),
+            direct: !parent.contains(FOLDER) && direct.contains(folder),
         });
     }
     Some(Manifest {
         lock: true,
+        own,
         ..manifest(Ecosystem::Npm, packages)
     })
 }
@@ -319,6 +354,7 @@ fn lock(
         .into_iter()
         .map(|p| (origin(p.source.as_deref()), p))
         .partition(|(from, _)| matches!(from, Origin::Path(p) if !origins::leaves_project(p)));
+    let names = own.iter().map(|(_, p)| p.name.clone()).collect();
     let direct: BTreeSet<String> = own.into_iter().flat_map(|(_, p)| p.dependencies).collect();
     let packages = others
         .into_iter()
@@ -332,144 +368,7 @@ fn lock(
         .collect();
     Some(Manifest {
         lock: true,
+        own: names,
         ..manifest(ecosystem, packages)
     })
-}
-
-/// `"1"` or `{ version = "1", git = "…" }`; uv may list several of these.
-fn table_dependency(name: &str, value: &str) -> Package {
-    let value = value.trim_start_matches(['[', ' ']);
-    let field = |key| toml::inline_value(value, key);
-    let origin = if let Some(url) = field("git") {
-        Origin::Git(url.to_owned())
-    } else if let Some(url) = field("url") {
-        Origin::Url(url.to_owned())
-    } else if let Some(path) = field("path") {
-        Origin::Path(path.to_owned())
-    } else if let Some(registry) = field("registry").filter(|r| !origins::is_default_registry(r)) {
-        Origin::OtherRegistry(registry.to_owned())
-    } else {
-        Origin::Registry
-    };
-    let plain = || (!value.starts_with('{')).then(|| toml::unquote(value));
-    let version = field("version").or_else(plain);
-    // `package = "real"` installs another name.
-    wanted(field("package").unwrap_or(name), version, origin)
-}
-
-/// Whether `table` lists dependencies (`Some(None)`) or is one of them.
-fn dependency_table(table: &str) -> Option<Option<&str>> {
-    if table.ends_with("dependencies") {
-        return Some(None);
-    }
-    if let Some((_, package)) = table.rsplit_once("dependencies.") {
-        return Some(Some(package));
-    }
-    // `[patch.crates-io]`, `[patch."https://…"]`, `[patch.crates-io.x]`
-    let registry = table.strip_prefix("patch.")?;
-    let unquoted = registry.rsplit(['"', '\'']).next().unwrap_or(registry);
-    Some(unquoted.split_once('.').map(|(_, package)| package))
-}
-
-fn cargo_toml(text: &str) -> Manifest {
-    let mut packages: Vec<Package> = Vec::new();
-    // `[dependencies.x]` and `x.git = "…"` spread one over several lines.
-    let mut spread: BTreeMap<(String, String), String> = BTreeMap::new();
-    for (table, name, value) in toml::entries(text) {
-        let Some(package) = dependency_table(&table) else {
-            continue;
-        };
-        let quoted = name.starts_with(['"', '\'']);
-        let (package, field) = match (package, name.split_once('.')) {
-            (Some(package), _) => (package, name.as_str()),
-            (None, Some((package, field))) if !quoted => (package, field),
-            (None, _) => {
-                if !toml::inherits(&value) {
-                    packages.push(table_dependency(toml::unquote(&name), &value));
-                }
-                continue;
-            }
-        };
-        let of = (table.to_string(), toml::unquote(package).to_owned());
-        let fields = spread.entry(of).or_default();
-        fields.push_str(&format!("{field} = {value}, "));
-    }
-    // `workspace = true` repeats what the workspace lists.
-    let spread = spread.iter().filter(|(_, fields)| !toml::inherits(fields));
-    packages.extend(
-        spread.map(|((_, name), fields)| table_dependency(name, &format!("{{ {fields} }}"))),
-    );
-    manifest(Ecosystem::Cargo, packages)
-}
-
-fn pyproject(text: &str) -> Manifest {
-    let mut packages = Vec::new();
-    let mut sources: BTreeMap<String, Origin> = BTreeMap::new();
-    let mut registries = BTreeSet::new();
-    for (table, name, value) in toml::entries(text) {
-        let table = &*table;
-        let lists_packages = (table == "project" && name == "dependencies")
-            || matches!(
-                table,
-                "project.optional-dependencies" | "dependency-groups" | "tool.uv.dev-dependencies"
-            )
-            || (table == "build-system" && name == "requires")
-            || (table == "tool.uv" && name == "dev-dependencies");
-        if lists_packages {
-            for spec in toml::strings(&value) {
-                let (name, origin) = origins::python_requested(&spec);
-                packages.push(wanted(&name, Some(&spec), origin));
-            }
-        } else if table == "tool.uv.sources" {
-            let source = table_dependency(&name, &value);
-            sources.insert(key(Ecosystem::Python, &name), source.origin);
-        } else if table.starts_with("tool.poetry.") && table.ends_with("dependencies") {
-            if name != "python" {
-                packages.push(table_dependency(&name, &value));
-            }
-        } else if (matches!(table, "tool.uv.index" | "tool.poetry.source") && name == "url")
-            || (table == "tool.uv" && name == "index-url")
-        {
-            registries.insert(toml::unquote(&value).to_owned());
-        } else if table == "tool.uv" && name == "extra-index-url" {
-            registries.extend(toml::strings(&value));
-        }
-    }
-    for package in &mut packages {
-        if let Some(origin) = sources.get(&key(Ecosystem::Python, &package.name)) {
-            package.origin = origin.clone();
-        }
-    }
-    registries.retain(|r| !origins::is_default_registry(r));
-    Manifest {
-        registries,
-        ..manifest(Ecosystem::Python, packages)
-    }
-}
-
-fn requirements(text: &str) -> Manifest {
-    let mut packages = Vec::new();
-    let mut registries = BTreeSet::new();
-    for line in text.lines() {
-        let line = line.trim().trim_end_matches('\\').trim_end();
-        let (option, value) = match line.split_once([' ', '=']) {
-            Some((option, value)) if line.starts_with('-') => (option, value.trim()),
-            _ => ("", line),
-        };
-        match option {
-            "-i" | "--index-url" | "--extra-index-url" => {
-                registries.insert(value.to_owned());
-            }
-            "" | "-e" | "--editable" if !value.is_empty() && !value.starts_with(['#', '-']) => {
-                let (name, origin) = origins::python_requested(value);
-                packages.push(wanted(&name, Some(value), origin));
-            }
-            _ => {}
-        }
-    }
-    registries.retain(|r| !origins::is_default_registry(r));
-    Manifest {
-        registries,
-        ..manifest(Ecosystem::Python, packages)
-    }
 }

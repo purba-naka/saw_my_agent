@@ -1,6 +1,6 @@
 //! Findings that rest on manifests and lockfiles before and after.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use super::commands::{Requested, Step};
 use super::findings::{
@@ -14,6 +14,8 @@ use super::{Context, Ecosystem, Finding, FindingKind, Level, Origin};
 /// A package that is new or different in one file.
 struct Fresh<'a> {
     file: &'a Difference,
+    /// Every file that shows it.
+    paths: Vec<&'a str>,
     package: &'a Package,
     added: bool,
 }
@@ -46,46 +48,78 @@ fn same_address(a: &Origin, b: &Origin) -> bool {
             // The user before the host, and pip's `@branch` behind the path.
             let (host, path) = url.split_once('/').unwrap_or((url, ""));
             let host = host.rsplit('@').next().unwrap_or(host);
-            let path = path.split('@').next().unwrap_or(path);
+            let branch = |(at, _): &(usize, &str)| *at > 0 && !path[..*at].ends_with('/');
+            let path = path
+                .match_indices('@')
+                .find(branch)
+                .map_or(path, |(at, _)| &path[..at]);
             let url = format!("{host}/{path}");
             let url = url.trim_end_matches('/').trim_end_matches(".git");
-            Some(
-                url.replace("github:", "github.com/")
-                    .replace("github.com:", "github.com/"),
-            )
+            let hosts = [
+                ("github:", "github.com/"),
+                ("gitlab:", "gitlab.com/"),
+                ("bitbucket:", "bitbucket.org/"),
+                ("github.com:", "github.com/"),
+                ("gitlab.com:", "gitlab.com/"),
+                ("bitbucket.org:", "bitbucket.org/"),
+            ];
+            let short = hosts
+                .iter()
+                .find_map(|(from, to)| Some(format!("{to}{}", url.strip_prefix(from)?)));
+            Some(short.unwrap_or_else(|| url.to_owned()))
         }
         _ => None,
     };
     place(a).is_some_and(|a| Some(a) == place(b))
 }
 
-/// A manifest repeats with less detail what the lockfile of the same change
-/// set says, so it only counts for packages that are not there.
+fn folder(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
+/// Whether the file at `path` is in the folder of `other` or below it.
+fn beside_or_below(path: &str, other: &str) -> bool {
+    let (path, other) = (folder(path), folder(other));
+    let below = path.strip_prefix(other);
+    other.is_empty() || below.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// The lockfile of the same change set that a manifest belongs to.
+fn lock_of<'a>(differences: &'a [Difference], file: &Difference) -> Option<&'a Difference> {
+    let locks = differences
+        .iter()
+        .filter(|d| d.lock && (d.set, d.ecosystem) == (file.set, file.ecosystem));
+    locks
+        .filter(|d| beside_or_below(&file.path, &d.path))
+        .max_by_key(|d| folder(&d.path).len())
+}
+
+/// Every new or different package once. A manifest repeats with less detail
+/// what its lockfile says, so it only counts for what is not there.
 fn fresh(differences: &[Difference]) -> Vec<Fresh<'_>> {
-    let changed = |d: &Difference| {
-        d.added
-            .iter()
-            .chain(&d.updated)
-            .map(|p| key(d.ecosystem, &p.name))
-            .collect()
-    };
-    let mut locked: BTreeMap<(usize, Ecosystem), BTreeSet<String>> = BTreeMap::new();
-    for d in differences.iter().filter(|d| d.lock) {
-        let names: BTreeSet<String> = changed(d);
-        locked
-            .entry((d.set, d.ecosystem))
-            .or_default()
-            .extend(names);
-    }
-    let mut seen = BTreeSet::new();
-    let mut found = Vec::new();
+    let mut seen = BTreeMap::new();
+    let mut found: Vec<Fresh> = Vec::new();
     for file in differences {
+        let lock = lock_of(differences, file).filter(|_| !file.lock);
+        let others = differences
+            .iter()
+            .filter(|d| (d.set, d.ecosystem) == (file.set, file.ecosystem) && d.path != file.path);
+        let others: Vec<&Difference> = others.filter(|_| !file.lock).collect();
         let added = file.added.iter().map(|p| (p, true));
         for (package, added) in added.chain(file.updated.iter().map(|p| (p, false))) {
             let name = key(file.ecosystem, &package.name);
-            let in_lock = locked
-                .get(&(file.set, file.ecosystem))
-                .is_some_and(|names| names.contains(&name));
+            let locked = lock.and_then(|l| l.locked.get(&name));
+            let told = match unusual(&package.origin) {
+                // The lockfile has to confirm an unusual origin.
+                Some(_) => locked == Some(&true),
+                // Known already, maybe moved from another manifest.
+                None => {
+                    locked.is_some() || (added && others.iter().any(|d| d.before.contains(&name)))
+                }
+            };
+            if told {
+                continue;
+            }
             let same = (
                 file.ecosystem,
                 name,
@@ -93,12 +127,20 @@ fn fresh(differences: &[Difference]) -> Vec<Fresh<'_>> {
                 &package.origin,
                 package.install_script,
             );
-            if (file.lock || !in_lock) && seen.insert(same) {
-                found.push(Fresh {
-                    file,
-                    package,
-                    added,
-                });
+            match seen.get(&same) {
+                Some(&at) => {
+                    let known: &mut Fresh = &mut found[at];
+                    known.paths.push(&file.path);
+                }
+                None => {
+                    seen.insert(same, found.len());
+                    found.push(Fresh {
+                        file,
+                        paths: vec![&file.path],
+                        package,
+                        added,
+                    });
+                }
             }
         }
     }
@@ -121,11 +163,27 @@ fn installs(context: &Context, ecosystem: Ecosystem, package: Option<&Package>) 
     calls.map(|s| s.call).collect()
 }
 
-/// Calls that edited a manifest or lockfile of `ecosystem`.
-fn manifest_edits(context: &Context, ecosystem: Ecosystem) -> Vec<usize> {
-    let of = |path: &str| manifests::kind(path).and_then(|k| k.ecosystem()) == Some(ecosystem);
-    let files = context.files.iter().filter(|f| of(&f.path));
-    files.flat_map(|f| f.edit_calls.clone()).collect()
+/// Calls that edited one of `paths`, or a manifest that a lockfile among them
+/// belongs to. An edit that failed changed nothing.
+fn edits(context: &Context, ecosystem: Ecosystem, paths: &[&str]) -> Vec<usize> {
+    let is_lock = |path: &str| manifests::kind(path).is_some_and(|k| k.is_lock());
+    let related = |edited: &str| {
+        let same = manifests::kind(edited).and_then(|k| k.ecosystem()) == Some(ecosystem);
+        let from =
+            |path: &&str| edited == *path || (is_lock(path) && beside_or_below(edited, path));
+        same && paths.iter().any(from)
+    };
+    let files = context.files.iter().filter(|f| !f.edit_calls.is_empty());
+    let calls = files
+        .filter(|f| related(&f.path))
+        .flat_map(|f| &f.edit_calls);
+    let worked = |call: &&usize| {
+        context
+            .entries
+            .get(**call)
+            .is_some_and(|e| e.ok != Some(false))
+    };
+    calls.filter(worked).copied().collect()
 }
 
 /// The calls that can have brought `f` in. A direct package that no command
@@ -134,7 +192,7 @@ fn evidence(context: &Context, f: &Fresh) -> Vec<usize> {
     let ecosystem = f.file.ecosystem;
     let mut calls = installs(context, ecosystem, Some(f.package));
     if calls.is_empty() {
-        calls = manifest_edits(context, ecosystem);
+        calls = edits(context, ecosystem, &f.paths);
         if !f.package.direct {
             calls.extend(installs(context, ecosystem, None));
         }
@@ -146,9 +204,14 @@ pub(super) fn from_files(context: &Context, differences: &[Difference]) -> Vec<F
     let packages = fresh(differences);
     let mut found = origins(context, &packages);
     found.extend(install_scripts(context, &packages));
-    found.extend(project_settings(differences));
+    found.extend(project_settings(context, differences));
     found.extend(notes(context, &packages));
     found
+}
+
+fn all_paths(group: &[&Fresh]) -> Vec<String> {
+    let paths = group.iter().flat_map(|f| &f.paths);
+    unique(paths.map(|p| (*p).to_owned()))
 }
 
 /// One finding per address: a mirror serves many packages.
@@ -171,7 +234,7 @@ fn origins(context: &Context, packages: &[Fresh]) -> Vec<Finding> {
             text: format!("{} ({eco}) {comes} from {origin}", listed(&names)),
             advice: CHECK_ORIGIN,
             calls: in_order(group.iter().flat_map(|f| evidence(context, f)).collect()),
-            paths: unique(group.iter().map(|f| f.file.path.clone())),
+            paths: all_paths(&group),
         }
     };
     by_origin.into_iter().map(finding).collect()
@@ -198,17 +261,18 @@ fn install_scripts(context: &Context, packages: &[Fresh]) -> Option<Finding> {
         ),
         advice: CHECK_SCRIPT,
         calls: in_order(scripted.iter().flat_map(|f| evidence(context, f)).collect()),
-        paths: unique(scripted.iter().map(|f| f.file.path.clone())),
+        paths: all_paths(&scripted),
     })
 }
 
 /// Install scripts and registries a manifest sets, unless a later change set
 /// took them back.
-fn project_settings(differences: &[Difference]) -> Vec<Finding> {
+fn project_settings(context: &Context, differences: &[Difference]) -> Vec<Finding> {
     let mut found = Vec::new();
     for d in differences {
         let last = differences.iter().rev().find(|x| x.path == d.path);
         let last = last.unwrap_or(d);
+        let calls = in_order(edits(context, d.ecosystem, &[&d.path]));
         for (name, command) in &d.scripts {
             if last.scripts_now.get(name) != Some(command) {
                 continue;
@@ -223,13 +287,17 @@ fn project_settings(differences: &[Difference]) -> Vec<Finding> {
                     shown(command)
                 ),
                 advice: "Read the command before anyone installs this project.",
-                calls: Vec::new(),
+                calls: calls.clone(),
                 paths: vec![d.path.clone()],
             });
         }
         for registry in &d.registries {
             if last.registries_now.contains(registry) {
-                found.push(registry_finding(registry, Vec::new(), vec![d.path.clone()]));
+                found.push(registry_finding(
+                    registry,
+                    calls.clone(),
+                    vec![d.path.clone()],
+                ));
             }
         }
     }
@@ -264,7 +332,9 @@ fn notes(context: &Context, packages: &[Fresh]) -> Vec<Finding> {
             parts.push(format!("changed version or origin: {}", listed(&updated)));
         }
         let mut calls = installs(context, ecosystem, None);
-        calls.extend(manifest_edits(context, ecosystem));
+        let paths = all_paths(&group);
+        let named: Vec<&str> = paths.iter().map(String::as_str).collect();
+        calls.extend(edits(context, ecosystem, &named));
         Finding {
             level: Level::Note,
             kind: FindingKind::NewPackages,
@@ -272,7 +342,7 @@ fn notes(context: &Context, packages: &[Fresh]) -> Vec<Finding> {
             text: format!("{} packages, {}", ecosystem.name(), parts.join("; ")),
             advice: CHECK_NEW,
             calls: in_order(calls),
-            paths: unique(group.iter().map(|f| f.file.path.clone())),
+            paths,
         }
     };
     by_ecosystem.into_iter().map(note).collect()

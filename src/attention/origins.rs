@@ -84,8 +84,17 @@ pub(super) fn leaves_project(path: &str) -> bool {
     false
 }
 
-/// Query values worth showing; any other may be a token.
-const PLAIN_QUERY: [&str; 6] = ["rev", "tag", "branch", "ref", "subdirectory", "path"];
+/// Values in a query or fragment worth showing; any other may be a token.
+const PLAIN_VALUES: [&str; 8] = [
+    "rev",
+    "tag",
+    "branch",
+    "ref",
+    "subdirectory",
+    "path",
+    "egg",
+    "sha256",
+];
 
 /// `text` with user names, passwords and query values taken out of its URLs.
 pub(super) fn masked(text: &str) -> String {
@@ -103,28 +112,63 @@ pub(super) fn masked(text: &str) -> String {
     out
 }
 
+/// Like `masked`, for a value that is one address and nothing else, so that a
+/// password may hold any character.
+pub(super) fn masked_address(address: &str) -> String {
+    if let Some(at) = address.find("://") {
+        let (scheme, rest) = address.split_at(at + 3);
+        let mut out = scheme.to_owned();
+        push_masked(&mut out, rest);
+        return out;
+    }
+    match address.split_once('@') {
+        // `me:password@host/simple`, not `github:me/repo@1` or `git@host:repo`
+        Some((user, host)) if user.contains(':') && !user.contains('/') => format!("***@{host}"),
+        _ => address.to_owned(),
+    }
+}
+
 /// `url` starts behind the `://`.
 fn push_masked(out: &mut String, url: &str) {
     let host_end = url.find(['/', '?', '#']).unwrap_or(url.len());
-    let (host, rest) = url.split_at(host_end);
+    let (mut host, mut rest) = url.split_at(host_end);
+    // `me:pass/word@host`: what stands behind the colon is not a port.
+    let port = |c: char| c.is_ascii_digit();
+    if !host.contains('@')
+        && !host.starts_with('[')
+        && host
+            .split_once(':')
+            .is_some_and(|(_, p)| !p.chars().all(port))
+        && let Some((_, behind)) = url.rsplit_once('@')
+    {
+        out.push_str("***@");
+        (host, rest) = behind.split_at(behind.find(['/', '?', '#']).unwrap_or(behind.len()));
+    }
     match host.rsplit_once('@') {
         // `git@` is how SSH addresses are written, not a secret.
         Some((user, host)) if user != "git" => out.push_str(&format!("***@{host}")),
         _ => out.push_str(host),
     }
     let (address, fragment) = rest.split_at(rest.find('#').unwrap_or(rest.len()));
-    let Some((path, query)) = address.split_once('?') else {
-        out.push_str(rest);
-        return;
+    match address.split_once('?') {
+        Some((path, query)) => out.push_str(&format!("{path}?{}", masked_values(query, "***"))),
+        None => out.push_str(address),
+    }
+    if let Some(fragment) = fragment.strip_prefix('#') {
+        // Without a name it is a branch or commit.
+        out.push_str(&format!("#{}", masked_values(fragment, fragment)));
+    }
+}
+
+/// `a=1&b=2` with unknown values hidden; `bare` stands for one without a name.
+fn masked_values(pairs: &str, bare: &str) -> String {
+    let show = |pair: &str| match pair.split_once('=') {
+        Some((name, _)) if PLAIN_VALUES.contains(&name) => pair.to_owned(),
+        Some((name, _)) => format!("{name}=***"),
+        None if pairs == pair => bare.to_owned(),
+        None => "***".to_owned(),
     };
-    let values: Vec<String> = query
-        .split('&')
-        .map(|pair| match pair.split_once('=') {
-            Some((name, _)) if !PLAIN_QUERY.contains(&name) => format!("{name}=***"),
-            _ => pair.to_owned(),
-        })
-        .collect();
-    out.push_str(&format!("{path}?{}{fragment}", values.join("&")));
+    pairs.split('&').map(show).collect::<Vec<_>>().join("&")
 }
 
 fn is_git(spec: &str) -> bool {
@@ -173,13 +217,19 @@ pub(super) fn requested(ecosystem: Ecosystem, spec: &str) -> (String, Origin) {
         Ecosystem::Npm => npm_requested(spec),
         Ecosystem::Python => python_requested(spec),
         Ecosystem::Cargo => {
-            let name = spec.split('@').next().unwrap_or(spec);
+            let name = match spec.contains("://") {
+                true => spec,
+                false => spec.split('@').next().unwrap_or(spec),
+            };
             (name.to_owned(), of_spec(name))
         }
     }
 }
 
 fn npm_requested(spec: &str) -> (String, Origin) {
+    if let Some(name) = spec.strip_prefix("jsr:") {
+        return (npm_name(name).0.to_owned(), npm_spec(spec));
+    }
     let origin = of_spec(spec);
     if origin != Origin::Registry {
         return (spec.to_owned(), origin);
@@ -226,7 +276,7 @@ pub(super) fn python_requested(spec: &str) -> (String, Origin) {
     let spec = spec.split(" #").next().unwrap_or(spec).trim();
     // `.[dev]` is the project itself with an extra.
     let spec = match spec.rsplit_once('[') {
-        Some((path, extra)) if path.starts_with(['.', '/']) && extra.ends_with(']') => path,
+        Some((path, extra)) if (path == "." || path.contains('/')) && extra.ends_with(']') => path,
         _ => spec,
     };
     if let Some((name, url)) = spec.split_once('@')
@@ -240,6 +290,11 @@ pub(super) fn python_requested(spec: &str) -> (String, Origin) {
     let origin = of_spec(spec);
     if origin != Origin::Registry {
         return (spec.to_owned(), origin);
+    }
+    // `packages/core`: no name has a slash.
+    let first = spec.split([' ', ';']).next().unwrap_or(spec);
+    if first.contains('/') {
+        return (first.to_owned(), Origin::Path(first.to_owned()));
     }
     let end = spec
         .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
@@ -255,6 +310,10 @@ pub(super) fn npm_resolved(name: &str, url: &str) -> Origin {
         Origin::Path(url.to_owned())
     } else if is_default_registry(url) {
         Origin::Registry
+    } else if let Some((host, _)) = url.split_once("/download/@")
+        && host.contains("npm.pkg.github.com")
+    {
+        Origin::OtherRegistry(host.to_owned())
     } else if url.contains("/-/") {
         // Every npm registry serves packages below `/-/`.
         let base = url.split("/-/").next().unwrap_or(url);
@@ -271,7 +330,8 @@ pub(super) fn npm_resolved(name: &str, url: &str) -> Origin {
 pub(super) fn cargo_source(source: &str) -> Origin {
     let (kind, url) = source.split_once('+').unwrap_or(("", source));
     match kind {
-        "git" => Origin::Git(url.to_owned()),
+        // Version 4 of the lockfile writes `feat%2Fx` for `feat/x`.
+        "git" => Origin::Git(url.replace("%2F", "/")),
         _ if is_default_registry(url) => Origin::Registry,
         "registry" | "sparse" => Origin::OtherRegistry(url.to_owned()),
         _ => Origin::Unknown,

@@ -279,7 +279,7 @@ fn a_failed_install_is_shown_as_failed() {
     let found = run(vec![failed], &[]);
     assert_eq!(
         texts(&found),
-        ["·Asked to install (npm): nope (the command failed)"]
+        ["·Asked to install (npm): nope (the command ended with an error)"]
     );
 }
 
