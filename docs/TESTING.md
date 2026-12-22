@@ -8,15 +8,15 @@ Principle: all development and CI run without network access or API keys.
 |---|---|---|
 | Unit | pure logic: restore planning, diff model, parsers, ranking | built-in `#[test]` |
 | Integration | real `git` in temp repos (snapshot, worktree, adopt) | `tempfile`, helper `TempRepo` (`tests/common`) |
-| CLI | exit codes, stdout, JSON shape | `std::process::Command` + `env!("CARGO_BIN_EXE_saw-my-agent")` (`tests/cli.rs`) |
+| CLI | exit codes, stdout, JSON shape | `std::process::Command` + `env!("CARGO_BIN_EXE_saw-my-agent")` (`tests/cli/`) |
 | Snapshot/golden | parsed fixtures, report rendering | `insta` (planned, not a dependency yet) |
 | Property | restore round-trip, snapshot tree equals file set | `proptest` (planned, not a dependency yet) |
 | Manual/smoke | real claude and maki, tiny prompts, budget capped | script, opt-in, never in CI |
 
 ## Running the tests
 
-- Windows: `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`. Because `cargo test` runs in parallel, timing-sensitive tests can fail under load: `process::lifecycle_tests::fast_path_spawn_git_has_bounded_overhead` (`src/process.rs`, 20 spawns < 2 s; observed failing in a parallel Windows run, 0.86 s alone) and `pipe_with_stdin_data_completes_promptly` (`tests/snapshot_restore.rs`, 2 s bound); rerun with `cargo test -- --test-threads=1`.
-- Doctor tests probe `claude` and `maki` on `PATH`. For deterministic results run them with `PATH` limited to the directory containing `git`. `doctor_outside_repository_fails_with_json_fail_level` (`tests/cli.rs`) is `#[ignore]` for this reason; run it with `cargo test -- --ignored` under that restricted `PATH`.
+- Windows: `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`. Because `cargo test` runs in parallel, timing-sensitive tests can fail under load: `process::lifecycle_tests::fast_path_spawn_git_has_bounded_overhead` (`src/process/lifecycle_tests.rs`, 20 spawns < 2 s; observed failing in a parallel Windows run, 0.86 s alone) and `pipe_with_stdin_data_completes_promptly` (`tests/snapshot_restore/`, 2 s bound); rerun with `cargo test -- --test-threads=1`.
+- Doctor tests probe `claude` and `maki` on `PATH`. For deterministic results run them with `PATH` limited to the directory containing `git`. `doctor_outside_repository_fails_with_json_fail_level` (`tests/cli/doctor.rs`) is `#[ignore]` for this reason; run it with `cargo test -- --ignored` under that restricted `PATH`.
 - Linux: use Docker (e.g. a `rust` image with Git) with dependencies vendored beforehand (`cargo vendor` plus the matching `.cargo/config.toml` source replacement) and the container started with `--network none`, so the suite proves it needs no network.
 - macOS: UNVERIFIED (no runner available).
 

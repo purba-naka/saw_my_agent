@@ -13,6 +13,7 @@ Guidance for AI coding agents working on `saw_my_agent`. These are project conve
 
 - Single Cargo package (lib + bin). The mock agent is built into `src/runner.rs` (`mock:pass` / `mock:fail` specs); there is no `tools/` directory. Binary `saw-my-agent` stays thin; logic lives in the library.
 - Modules (`src/lib.rs`): `activity`, `changes`, `retention`, `style`, `tui`, `cli`, `commands`, `diff`, `doctor`, `error`, `git`, `guard`, `lock`, `process`, `race`, `restore`, `runner`, `snapshot`, `store`, `timefmt`, `workspace`. Only `git` builds git commands. Only `runner` spawns agents and setup/check commands. All child processes go through `process::Managed`.
+- A module is `src/foo.rs` plus child files in `src/foo/` (unit tests in `src/foo/tests.rs`). Paths like `src/tui.rs` in these docs mean the whole module.
 - Synchronous code; threads and channels for concurrency.
 
 ## Safety rules (hard)
@@ -32,6 +33,7 @@ Guidance for AI coding agents working on `saw_my_agent`. These are project conve
 
 ## Style
 
+- No `.rs` file over 500 lines (`tests/file_size.rs` enforces it). Split by responsibility and re-export so callers keep their paths.
 - Errors: one `thiserror` enum in `src/error.rs` with an `exit_code()` mapping; `main` only prints and exits. (`anyhow` was dropped as unnecessary.)
 - No comments restating code; document invariants and why.
 - Windows is a first-class platform: use `Path`/`PathBuf`, avoid shell-specific assumptions, test path edge cases.
