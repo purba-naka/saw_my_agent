@@ -19,7 +19,7 @@
 | Undo what an agent did, untracked files included | `guard` + `restore` |
 | Try several models on one task and keep the best | `race`, `compare`, `adopt` |
 
-> **Status: experimental (0.5.0).** Tested on Windows and Linux; macOS is unverified. It is not a backup or a sandbox, so keep normal backups.
+> **Status: experimental (0.5.1).** Tested on Windows and Linux; macOS is unverified. It is not a backup or a sandbox, so keep normal backups.
 
 ## Install
 
@@ -43,7 +43,7 @@ saw-my-agent restore <id>            # preview the undo
 saw-my-agent restore <id> --apply    # takes a safety snapshot, then restores
 ```
 
-**Using Maki?** `saw-my-agent hook --print-config --maki` prints a small plugin; its first lines say where to save it. Then use `guard -- maki`.
+**Using Maki?** `saw-my-agent hook --print-config --maki` prints a small plugin; its first lines say where to save it. Then use `guard -- maki`. Print it again after upgrading.
 
 `guard` prints the snapshot `<id>` when it finishes. It works with any command, for example `guard -- codex`; without a hook the session shows file changes but no tool calls. Inside Claude, interrupt with Esc: Ctrl-C also ends the guard session (the before snapshot still covers you).
 

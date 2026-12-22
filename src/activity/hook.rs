@@ -1,5 +1,6 @@
 //! Ingesting Claude Code hook payloads.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -42,7 +43,7 @@ pub struct Lifecycle {
 const MAX_CWD_BYTES: usize = 4096;
 
 pub fn record_hook(payload: &[u8], start: &Path) -> Result<()> {
-    record_scoped_hook(payload, start, false, false)
+    record_scoped_hook(payload, start, false)
 }
 
 /// The Lua plugin that sends Maki's tool calls here, shaped as Claude Code
@@ -62,12 +63,48 @@ pub fn maki_plugin(global: bool) -> String {
 }
 
 /// `global`: the hook covers every repository, so it records metadata only.
-/// `maki`: Claude Code's settings say nothing about this caller.
-pub fn record_scoped_hook(payload: &[u8], start: &Path, global: bool, maki: bool) -> Result<()> {
+pub fn record_scoped_hook(payload: &[u8], start: &Path, global: bool) -> Result<()> {
+    let v: Value = serde_json::from_slice(payload)?;
+    let find_repo = |cwd: Option<&str>, event: &str| {
+        // Claude Code runs both hooks; the project's own one wins.
+        let repo = payload_repo(cwd, start, global)?;
+        Ok(repo.filter(|repo| !(global && covered_locally(repo, event))))
+    };
+    record_event(&v, global, now_ms(), find_repo)
+}
+
+/// Records events from the Maki plugin: one JSON object per line, in order,
+/// each with the time it happened in `ts_ms`. A line that cannot be recorded
+/// does not affect the others.
+pub fn record_maki_events(payload: &[u8], start: &Path, global: bool) {
+    // Opening a repository starts Git, which would dominate a long batch.
+    let mut opened: HashMap<Option<String>, Option<Repo>> = HashMap::new();
+    for line in payload.split(|b| *b == b'\n') {
+        let Ok(v) = serde_json::from_slice::<Value>(line) else {
+            continue;
+        };
+        let find_repo = |cwd: Option<&str>, _: &str| {
+            let repo = opened
+                .entry(cwd.map(str::to_owned))
+                .or_insert_with(|| payload_repo(cwd, start, global).ok().flatten());
+            Ok(repo.clone())
+        };
+        let now = now_ms();
+        // Lua numbers are floats and may be written as such.
+        let ts_ms = v["ts_ms"].as_f64().map_or(now, |ts| now.min(ts as u64));
+        let _ = record_event(&v, global, ts_ms, find_repo);
+    }
+}
+
+fn record_event(
+    v: &Value,
+    global: bool,
+    ts_ms: u64,
+    find_repo: impl FnOnce(Option<&str>, &str) -> Result<Option<Repo>>,
+) -> Result<()> {
     if std::env::var_os("SAW_RACE_CHILD").is_some() {
         return Ok(());
     }
-    let v: Value = serde_json::from_slice(payload)?;
     let Some(event) = v["hook_event_name"].as_str().filter(|s| EVENTS.contains(s)) else {
         return Ok(());
     };
@@ -80,12 +117,9 @@ pub fn record_scoped_hook(payload: &[u8], start: &Path, global: bool, maki: bool
     if is_tool && tool.is_empty() {
         return Err(Error::Operational("missing tool".into()));
     }
-    let Some(repo) = payload_repo(v["cwd"].as_str(), start, global)? else {
+    let Some(repo) = find_repo(v["cwd"].as_str(), event)? else {
         return Ok(());
     };
-    if global && !maki && covered_locally(&repo, event) {
-        return Ok(());
-    }
     let mut mode = RecordingMode::for_repo(&repo);
     if global {
         mode = mode.min(RecordingMode::Metadata);
@@ -103,9 +137,9 @@ pub fn record_scoped_hook(payload: &[u8], start: &Path, global: bool, maki: bool
         Writer::append_to(&path)
     }
     .map_err(|e| Error::io("opening activity file", e))?;
-    let lifecycle = lifecycle_of(&v, event, session, &repo);
+    let lifecycle = lifecycle_of(v, event, session, &repo, ts_ms);
     if is_tool {
-        let mut entry = tool_entry(&v, &lifecycle, tool, mode);
+        let mut entry = tool_entry(v, &lifecycle, tool, mode);
         if !entry.input.is_null() {
             entry.root = Some(repo.root().to_string_lossy().into_owned());
             entry.cwd = base_of_relative_path(v["cwd"].as_str(), tool, &entry.input);
@@ -182,12 +216,12 @@ fn lock_activity_dir(repo: &Repo) -> Result<(PathBuf, Lock)> {
     Ok((dir, lock))
 }
 
-fn lifecycle_of(v: &Value, event: &str, session: &str, repo: &Repo) -> Lifecycle {
+fn lifecycle_of(v: &Value, event: &str, session: &str, repo: &Repo, ts_ms: u64) -> Lifecycle {
     Lifecycle {
         v: 2,
         event: event.into(),
         session_id: session.into(),
-        ts_ms: now_ms(),
+        ts_ms,
         agent_id: v["agent_id"].as_str().and_then(identifier),
         agent_type: v["agent_type"].as_str().and_then(agent_name),
         guard_id: crate::guard::current_guard_id(repo),

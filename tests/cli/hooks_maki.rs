@@ -47,6 +47,42 @@ fn payload_file_is_recorded_and_a_bad_one_is_silent() {
 }
 
 #[test]
+fn a_file_of_events_is_recorded_in_order_with_their_own_times() {
+    let t = TempRepo::new();
+    let event = |name: &str, id: u64, ts: f64| {
+        json!({
+            "session_id": "s", "hook_event_name": name, "tool_name": "read",
+            "tool_use_id": format!("t{id}"), "tool_input": {"path": "a\nb"}, "ts_ms": ts,
+        })
+        .to_string()
+    };
+    let mut lines = vec![event("SessionStart", 0, 1000.0)];
+    lines.extend((1..=60).map(|i| event("PreToolUse", i, 1000.0 + i as f64)));
+    lines.push("not json".into());
+    lines.extend((1..=60).map(|i| event("PostToolUse", i, 2000.0 + i as f64)));
+    lines.push(event("SessionEnd", 0, 1e18));
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("events.jsonl");
+    fs::write(&file, lines.join("\n")).unwrap();
+    let path = file.to_str().unwrap();
+    let out = run(t.path(), &["hook", "--maki", "--payload-file", path]);
+    assert_eq!(out.status.code(), Some(0));
+
+    let session = &activity(&t)[0];
+    let calls = session["entries"].as_array().unwrap();
+    assert_eq!(calls.len(), 60);
+    assert!(calls.iter().all(|c| c["ok"] == true));
+    assert_eq!(calls[59]["ts_ms"], 1060);
+    assert_eq!(session["started_ms"], 1000);
+    let ended = session["ended_ms"].as_u64().unwrap();
+    assert!(
+        (2060..1_000_000_000_000_000).contains(&ended),
+        "not in the future"
+    );
+    assert!(t.exists(".git/saw/activity/s.owner"));
+}
+
+#[test]
 fn global_scope_is_metadata_only_and_ignores_the_claude_hook() {
     let t = TempRepo::new();
     assert!(run(t.path(), &["hook", "--install"]).status.success());

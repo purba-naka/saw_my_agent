@@ -17,7 +17,7 @@ mod writer;
 #[cfg(test)]
 mod tests;
 
-pub use hook::{Lifecycle, maki_plugin, record_hook, record_scoped_hook};
+pub use hook::{Lifecycle, maki_plugin, record_hook, record_maki_events, record_scoped_hook};
 pub use model::{Entry, IDENTIFYING_FIELDS, RecordingMode, cap_input, now_ms};
 pub use reader::load;
 pub use sessions::{Session, Source, activity_dir, discover, discover_matching};

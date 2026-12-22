@@ -179,7 +179,7 @@ pub enum Command {
         /// The caller is Maki, not Claude Code.
         #[arg(long, conflicts_with_all=["install","uninstall","status","apply"])]
         maki: bool,
-        /// Read the event from this file instead of stdin.
+        /// Read events, one JSON object per line, from this file, not stdin.
         #[arg(
             long,
             value_name = "PATH",

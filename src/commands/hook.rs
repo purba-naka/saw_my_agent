@@ -98,7 +98,11 @@ pub(super) fn hook(
             Some(path) => read_payload_file(path),
             None => read_stdin(),
         };
-        let _ = crate::activity::record_scoped_hook(&payload, start, global, maki);
+        if maki {
+            crate::activity::record_maki_events(&payload, start, global);
+        } else {
+            let _ = crate::activity::record_scoped_hook(&payload, start, global);
+        }
     }
     Ok(0)
 }
