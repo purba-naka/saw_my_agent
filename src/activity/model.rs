@@ -1,0 +1,155 @@
+//! One recorded tool call, and how much of its input is kept.
+
+use std::fs;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::reader::check_path;
+use super::{MAX_INPUT_BYTES, PREVIEW_BYTES};
+use crate::store::Repo;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Entry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// Subagent kind such as `general-purpose`, when the agent reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_id: Option<String>,
+    /// Agent calls only: the subagent run this call launched
+    /// (`tool_response.agentId`, equal to that subagent's `agent_id`, E22).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launched_agent: Option<String>,
+    /// Agent calls only: `completed` or `async_launched` (background).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<String>,
+    /// Race streams only: the Agent call a subagent call belongs to
+    /// (`parent_tool_use_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_call: Option<String>,
+    pub v: u32,
+    pub ts_ms: u64,
+    pub tool: String,
+    pub input: Value,
+    /// `None` when the outcome is not known (e.g. the stream ended first).
+    #[serde(default)]
+    pub ok: Option<bool>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub subagent: bool,
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Tool names come from the agent; keep them short and printable.
+pub(super) fn clean_tool(name: &str) -> String {
+    crate::error::sanitize_diagnostic(truncate_utf8(name, 200), 400)
+}
+
+pub(super) fn truncate_utf8(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Keeps small inputs as they are; replaces huge ones with a marker and a
+/// preview so one giant `Write` cannot fill the disk.
+pub fn cap_input(input: Value) -> Value {
+    bounded_input(input, MAX_INPUT_BYTES)
+}
+
+fn bounded_input(input: Value, limit: usize) -> Value {
+    let text = input.to_string();
+    if text.len() <= limit {
+        return input;
+    }
+    json!({
+        "_truncated": true,
+        "_bytes": text.len(),
+        "preview": truncate_utf8(&text, PREVIEW_BYTES),
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RecordingMode {
+    Off,
+    Metadata,
+    Preview,
+    Full,
+}
+
+impl RecordingMode {
+    fn parse(value: &str) -> Self {
+        match value.trim() {
+            "full" => Self::Full,
+            "preview" => Self::Preview,
+            "metadata" => Self::Metadata,
+            _ => Self::Off,
+        }
+    }
+
+    pub fn for_repo(repo: &Repo) -> Self {
+        use std::io::Read;
+        let dir = repo.saw_dir();
+        let path = dir.join("recording-mode");
+        if check_path(dir, true)
+            .and_then(|_| check_path(&path, false))
+            .is_err()
+        {
+            return Self::Off;
+        }
+        let mode = match fs::File::open(path) {
+            Ok(file) => {
+                let mut text = String::new();
+                match file.take(65).read_to_string(&mut text) {
+                    Ok(n) if n <= 64 => Self::parse(&text),
+                    _ => Self::Off,
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::Full,
+            Err(_) => Self::Off,
+        };
+        match std::env::var("SAW_RECORDING_MODE") {
+            Ok(value) => mode.min(Self::parse(&value)),
+            Err(std::env::VarError::NotPresent) => mode,
+            Err(_) => Self::Off,
+        }
+    }
+
+    pub(super) fn input(self, value: &Value) -> Value {
+        match self {
+            Self::Off | Self::Metadata => Value::Null,
+            Self::Preview => bounded_input(value.clone(), PREVIEW_BYTES),
+            Self::Full => cap_input(value.clone()),
+        }
+    }
+}
+
+pub fn is_mcp(tool: &str) -> bool {
+    tool.starts_with("mcp__")
+}
+
+/// `mcp__github__create_issue` -> `github`.
+pub fn mcp_server(tool: &str) -> Option<&str> {
+    tool.strip_prefix("mcp__")?.split("__").next()
+}

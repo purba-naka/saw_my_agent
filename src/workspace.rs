@@ -10,6 +10,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result, store::Repo};
+mod fault;
+
+#[cfg(test)]
+pub(crate) use fault::arm_failpoint;
+pub(crate) use fault::failpoint;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -181,34 +186,6 @@ fn verify(repo: &Repo, entry: &Entry) -> Result<PathBuf> {
         return Err(invalid());
     }
     Ok(marker)
-}
-
-#[cfg(test)]
-thread_local! {
-    static FAILPOINT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
-}
-
-/// Arms a one-shot failpoint for the current thread (tests only).
-#[cfg(test)]
-pub(crate) fn arm_failpoint(name: &'static str) {
-    FAILPOINT.with(|f| f.set(Some(name)));
-}
-
-/// Test-only fault injection: fails once when `name` is armed on this
-/// thread. Compiles to a no-op outside `cfg(test)`.
-#[cfg(test)]
-pub(crate) fn failpoint(name: &'static str) -> Result<()> {
-    if FAILPOINT.with(|f| f.get()) == Some(name) {
-        FAILPOINT.with(|f| f.set(None));
-        return Err(Error::Operational(format!("failpoint {name}")));
-    }
-    Ok(())
-}
-
-#[cfg(not(test))]
-#[inline(always)]
-pub(crate) fn failpoint(_name: &'static str) -> Result<()> {
-    Ok(())
 }
 
 fn io(e: std::io::Error) -> Error {
@@ -460,53 +437,4 @@ pub fn clean(repo: &Repo, min_age: Duration, apply: bool) -> Result<CleanReport>
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn partial_clean_failure_reports_error_and_keeps_evidence() {
-        let t = crate::race::common::TempRepo::new();
-        t.write("a", "base");
-        t.commit_all("base");
-        let repo = Repo::open(t.path()).unwrap();
-        let agents = ["mock:pass".to_string(), "mock:pass".to_string()];
-        crate::race::execute(&repo, &agents, "", None, None, None, None).unwrap();
-        arm_failpoint("workspace-remove");
-        let report = clean(&repo, Duration::ZERO, true).unwrap();
-        assert_eq!(report.items.len(), 2);
-        let failed: Vec<_> = report.items.iter().filter(|i| i.error.is_some()).collect();
-        assert_eq!(failed.len(), 1);
-        assert_eq!(report.items.iter().filter(|i| i.removed).count(), 1);
-        let f = failed[0];
-        assert!(!f.removed);
-        assert!(f.path.exists());
-        let reg = registry(&repo)
-            .unwrap()
-            .join(file_name(&f.run_id, f.attempt).unwrap());
-        assert!(reg.exists());
-        assert_eq!(
-            crate::commands::clean_exit(
-                report.applied,
-                report
-                    .items
-                    .iter()
-                    .map(|i| (i.error.is_some(), i.eligible, i.removed))
-            ),
-            1
-        );
-        let retry = clean(&repo, Duration::ZERO, true).unwrap();
-        assert!(retry.items.iter().all(|i| i.removed && i.error.is_none()));
-    }
-
-    #[test]
-    fn parses_plain_and_suffixed_durations() {
-        assert_eq!(parse_age("30").unwrap(), Duration::from_secs(30));
-        assert_eq!(parse_age("30s").unwrap(), Duration::from_secs(30));
-        assert_eq!(parse_age("10m").unwrap(), Duration::from_secs(600));
-        assert_eq!(parse_age("2h").unwrap(), Duration::from_secs(7200));
-        assert_eq!(parse_age("7d").unwrap(), Duration::from_secs(604800));
-        assert!(parse_age("").is_err());
-        assert!(parse_age("abc").is_err());
-        assert!(parse_age("-1").is_err());
-    }
-}
+mod tests;

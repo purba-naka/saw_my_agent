@@ -1,0 +1,187 @@
+//! Ingesting Claude Code hook payloads.
+
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::model::{Entry, RecordingMode, clean_tool, now_ms, truncate_utf8};
+use super::reader::check_path;
+use super::sessions::activity_dir;
+use super::settings::{HOOK_COMMAND, scan, settings_bytes};
+use super::writer::{Writer, open_options};
+use super::{EVENTS, agent_name, identifier, valid_session};
+use crate::error::{Error, Result};
+use crate::store::Repo;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Lifecycle {
+    v: u32,
+    pub event: String,
+    session_id: String,
+    pub ts_ms: u64,
+    pub agent_id: Option<String>,
+    pub agent_type: Option<String>,
+    pub guard_id: Option<String>,
+    /// SubagentStop only: the payload's own `agent_type` was missing or
+    /// empty. Stored because `agent_type` above keeps only valid names, so
+    /// `None` there cannot tell "no type" from "rejected type". Absent in
+    /// logs written before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) untyped: Option<bool>,
+}
+
+pub fn record_hook(payload: &[u8], start: &Path) -> Result<()> {
+    record_scoped_hook(payload, start, false)
+}
+
+pub fn record_scoped_hook(payload: &[u8], start: &Path, global: bool) -> Result<()> {
+    if std::env::var_os("SAW_RACE_CHILD").is_some() {
+        return Ok(());
+    }
+    let v: Value = serde_json::from_slice(payload)?;
+    let Some(event) = v["hook_event_name"].as_str().filter(|s| EVENTS.contains(s)) else {
+        return Ok(());
+    };
+    let session = v["session_id"]
+        .as_str()
+        .filter(|s| valid_session(s))
+        .ok_or_else(|| Error::Operational("invalid session".into()))?;
+    let is_tool = matches!(event, "PreToolUse" | "PostToolUse" | "PostToolUseFailure");
+    let tool = v["tool_name"].as_str().unwrap_or_default();
+    if is_tool && tool.is_empty() {
+        return Err(Error::Operational("missing tool".into()));
+    }
+    let cwd = v["cwd"].as_str();
+    let repo = match Repo::open(start) {
+        Ok(repo) => {
+            if let Some(cwd) = cwd {
+                let cwd = Path::new(cwd);
+                let same = if cwd.is_absolute() {
+                    cwd == repo.root() || Repo::open(cwd).is_ok_and(|r| r.root() == repo.root())
+                } else {
+                    !global
+                };
+                if !same {
+                    return Ok(());
+                }
+            }
+            repo
+        }
+        Err(e) if !global => match cwd {
+            Some(cwd) => Repo::open(Path::new(cwd))?,
+            None => return Err(e),
+        },
+        Err(e) => return Err(e),
+    };
+    if global {
+        let local = repo.root().join(".claude").join("settings.local.json");
+        match settings_bytes(&local) {
+            Ok(None) => {}
+            Ok(Some(bytes)) => {
+                let covered = serde_json::from_slice::<Value>(&bytes)
+                    .ok()
+                    .and_then(|root| scan(&root, HOOK_COMMAND))
+                    .map(|(_, _, events)| events);
+                if covered.is_none_or(|events| events.contains(&event)) {
+                    return Ok(());
+                }
+            }
+            Err(_) => return Ok(()),
+        }
+    }
+    let mut mode = RecordingMode::for_repo(&repo);
+    if global {
+        mode = mode.min(RecordingMode::Metadata);
+    }
+    if mode == RecordingMode::Off {
+        return Ok(());
+    }
+    let dir = activity_dir(&repo);
+    for path in [repo.saw_dir(), &dir] {
+        check_path(path, true).map_err(|e| Error::io("checking activity directory", e))?;
+    }
+    fs::create_dir_all(&dir).map_err(|e| Error::io("creating activity directory", e))?;
+    check_path(&dir.join("lock"), false).map_err(|e| Error::io("checking activity lock", e))?;
+    let _lock = crate::lock::Lock::acquire(&dir)?;
+    crate::retention::ensure_no_pending(&dir)
+        .map_err(|e| Error::io("pending activity recovery", e))?;
+    let path = dir.join(format!("{session}.jsonl"));
+    let fresh = event == "SessionStart" && !path.try_exists().unwrap_or(true);
+    let mut w = if fresh {
+        Writer::create_new(&path)
+    } else {
+        Writer::append_to(&path)
+    }
+    .map_err(|e| Error::io("opening activity file", e))?;
+    let lifecycle = Lifecycle {
+        v: 2,
+        event: event.into(),
+        session_id: session.into(),
+        ts_ms: now_ms(),
+        agent_id: v["agent_id"].as_str().and_then(identifier),
+        agent_type: v["agent_type"].as_str().and_then(agent_name),
+        guard_id: crate::guard::current_guard_id(&repo),
+        untyped: (event == "SubagentStop").then(|| match &v["agent_type"] {
+            Value::Null => true,
+            Value::String(s) => s.is_empty(),
+            _ => false,
+        }),
+    };
+    if is_tool {
+        let failed = event == "PostToolUseFailure";
+        let state = match event {
+            "PreToolUse" => "running",
+            "PostToolUse" => "success",
+            _ if v["is_interrupt"] == true => "interrupted",
+            _ => "failed",
+        };
+        let launched = (event == "PostToolUse" && matches!(tool, "Agent" | "Task"))
+            .then(|| &v["tool_response"]);
+        let entry = Entry {
+            v: 2,
+            ts_ms: lifecycle.ts_ms,
+            tool: clean_tool(tool),
+            input: mode.input(&v["tool_input"]),
+            ok: (event != "PreToolUse").then_some(!failed),
+            duration_ms: v["duration_ms"].as_u64(),
+            error: v["error"]
+                .as_str()
+                .filter(|_| failed && mode == RecordingMode::Full)
+                .map(|e| truncate_utf8(e, 2000).to_owned()),
+            subagent: lifecycle.agent_id.is_some(),
+            state: Some(state.into()),
+            call_id: v["tool_use_id"].as_str().and_then(identifier),
+            agent_id: lifecycle.agent_id.clone(),
+            agent_type: lifecycle.agent_type.clone(),
+            guard_id: lifecycle.guard_id.clone(),
+            // Only these two identifiers are read from `tool_response`
+            // (ADR 0008); the subagent's output is never stored.
+            launched_agent: launched
+                .and_then(|r| r["agentId"].as_str())
+                .and_then(identifier),
+            launch: launched
+                .and_then(|r| r["status"].as_str())
+                .filter(|s| matches!(*s, "completed" | "async_launched"))
+                .map(str::to_owned),
+            parent_call: None,
+        };
+        let mut record = serde_json::to_value(entry)?;
+        record["event"] = json!(event);
+        record["session_id"] = json!(session);
+        w.write(&record);
+    } else {
+        w.write_marker(&lifecycle);
+        if fresh && w.dropped == 0 {
+            let mut marker = open_options(true)
+                .open(dir.join(format!("{session}.owner")))
+                .map_err(|e| Error::io("creating owner marker", e))?;
+            marker
+                .write_all(session.as_bytes())
+                .map_err(|e| Error::io("writing owner marker", e))?;
+        }
+    }
+    Ok(())
+}

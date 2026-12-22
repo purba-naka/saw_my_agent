@@ -1,0 +1,14 @@
+//! CLI tests: exit codes, stdout and JSON shape, grouped by topic.
+
+#[path = "../common/mod.rs"]
+mod common;
+
+mod activity;
+mod basics;
+mod clean;
+mod doctor;
+mod guard;
+mod helpers;
+mod hooks_config;
+mod hooks_record;
+mod race;

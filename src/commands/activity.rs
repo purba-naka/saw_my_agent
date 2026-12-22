@@ -1,0 +1,92 @@
+//! `activity`: the recorded-session browser and storage maintenance.
+
+use std::path::Path;
+
+use super::print_json;
+use crate::cli::Cli;
+use crate::error::Result;
+use crate::snapshot;
+use crate::store::Repo;
+use crate::style::{self, Stream};
+
+// One parameter per command-line flag of this subcommand.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn activity(
+    cli: &Cli,
+    start: &Path,
+    session: &Option<String>,
+    text: bool,
+    expand: bool,
+    changes: bool,
+    storage: bool,
+    prune_days: Option<u64>,
+    apply: bool,
+    expected: &Option<String>,
+    recover_prune: bool,
+) -> Result<i32> {
+    let repo = Repo::open(start)?;
+    if storage || prune_days.is_some() || recover_prune {
+        let report =
+            crate::retention::run(&repo, prune_days, apply, recover_prune, expected.as_deref())?;
+        print_json(&report, cli.json_envelope)?;
+        return Ok(0);
+    }
+    let reload = || crate::activity::discover_matching(&repo, session.as_deref());
+    let sessions = reload()?;
+    let interactive = !cli.json
+        && !text
+        && style::on(Stream::Out)
+        && std::io::IsTerminal::is_terminal(&std::io::stdin());
+    // Change sets cost Git calls, so they are only computed on
+    // request, one session at a time. The cache diffs a guard shared
+    // by several (resumed) sessions once.
+    let mut change_cache = std::collections::HashMap::new();
+    let snapshots = if changes && !interactive {
+        snapshot::list(&repo)?
+    } else {
+        Vec::new()
+    };
+    if cli.json && changes {
+        #[derive(serde::Serialize)]
+        struct WithChanges<'a> {
+            #[serde(flatten)]
+            session: &'a crate::activity::Session,
+            changes: Vec<crate::changes::ChangeSet>,
+        }
+        let mut out: Vec<WithChanges> = Vec::with_capacity(sessions.len());
+        for session in &sessions {
+            let changes =
+                crate::changes::for_session_cached(&repo, session, &snapshots, &mut change_cache);
+            out.push(WithChanges { session, changes });
+        }
+        print_json(&out, cli.json_envelope)?;
+    } else if cli.json {
+        print_json(&sessions, cli.json_envelope)?;
+    } else if interactive {
+        crate::tui::run(sessions, &repo, reload)?;
+    } else if sessions.is_empty() {
+        println!(
+            "No recorded activity yet.\nInteractive Claude Code sessions: saw-my-agent hook --install\nRaces record it automatically."
+        );
+    } else if changes {
+        let colour = style::on(Stream::Out);
+        for session in &sessions {
+            print!(
+                "{}",
+                crate::activity::render_text(std::slice::from_ref(session), expand, colour)
+            );
+            let sets =
+                crate::changes::for_session_cached(&repo, session, &snapshots, &mut change_cache);
+            print!(
+                "{}",
+                crate::changes::render_text(&repo, &sets, expand, colour)
+            );
+        }
+    } else {
+        print!(
+            "{}",
+            crate::activity::render_text(&sessions, expand, style::on(Stream::Out))
+        );
+    }
+    Ok(0)
+}
