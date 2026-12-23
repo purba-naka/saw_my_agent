@@ -72,7 +72,7 @@ pub(super) fn write_file(
 pub(super) fn delete_file(dir: &Dir, rel: &str) -> Result<()> {
     match dir.remove_file(rel) {
         Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if is_absent(&e) => {}
         Err(e) => return Err(Error::io(format!("deleting {rel}"), e)),
     }
     let mut parent = Path::new(rel).parent();

@@ -20,7 +20,7 @@
 | Undo what an agent did, untracked files included | `guard` + `restore` |
 | Try several models on one task and keep the best | `race`, `compare`, `adopt` |
 
-> **Status: experimental (0.6.1).** Tested on Windows and Linux; macOS is unverified. It is not a backup or a sandbox, so keep normal backups.
+> **Status: experimental (0.7.0).** Tested on Windows and Linux; macOS is unverified. It is not a backup or a sandbox, so keep normal backups.
 
 ## Install
 
@@ -42,6 +42,7 @@ saw-my-agent activity                # browse calls and changed files (also live
 saw-my-agent show --patch            # what the last guard session changed
 saw-my-agent restore <id>            # preview the undo
 saw-my-agent restore <id> --apply    # takes a safety snapshot, then restores
+saw-my-agent restore <id> src/a.js web/   # only these files and folders
 ```
 
 **Using Maki?** `saw-my-agent hook --print-config --maki` prints a small plugin; its first lines say where to save it. Then use `guard -- maki`. Print it again after upgrading.
@@ -135,7 +136,8 @@ Logs stay local in `.git/saw/`, but **can contain secrets**.
 ## Safety
 
 - Your index, HEAD, branches and stash are untouched, except where you ask (`restore --apply`, `adopt` creates a branch, plus whatever your guarded command does).
-- `restore` and `clean` are dry runs until `--apply`. Restore keeps files missing from the target unless you pass `--delete-new`, which needs the full snapshot ID and `--expected-tree` from the preview.
+- `restore` and `clean` are dry runs until `--apply`. Restore keeps files missing from the target unless you pass `--delete-new`, which needs the full snapshot ID and `--expected-tree` from the preview; the preview prints the whole command.
+- `restore <id> <paths>` leaves everything else alone. Paths start in the folder you are in; a folder takes along what is below it. One path with nothing to restore stops the whole command. A rename is one file gone and one new, so name both. Restoring a manifest without its lockfile can leave the two out of step.
 - Restore is not atomic across files. If it stops partway, run `doctor`, then `recover` (preview), then `recover --apply`. Don't delete `.git/saw/restore.pending`.
 - Timeouts and Ctrl-C stop the whole process tree of agents, setup and check commands.
 
@@ -149,7 +151,7 @@ Logs stay local in `.git/saw/`, but **can contain secrets**.
 | `hook` | `--install`, `--uninstall`, `--status`, `--print-config`, `--maki`, `--global`, `--apply` |
 | `show [id]`, `diff <a> [b]`, `log [--runs]` | Inspect snapshots and runs |
 | `snapshot [-m msg]` | Take a snapshot by hand |
-| `restore <id>`, `recover` | Return to a snapshot; roll back a partial restore |
+| `restore <id> [paths]`, `recover` | Return to a snapshot, or only some files; roll back a partial restore |
 | `race`, `compare`, `adopt` | Run, compare and adopt agent attempts |
 | `clean [--runs] [--older-than 30d]` | Remove finished worktrees or run records |
 

@@ -9,3 +9,4 @@ mod links;
 mod locking;
 mod recovery;
 mod restore_apply;
+mod selective;

@@ -92,17 +92,20 @@ undo:   saw-my-agent restore 7f3a9c1 --apply
 - Purpose: show changes between snapshots/attempt results using `git diff` on the commits.
 
 ### restore
-- Syntax: `saw-my-agent restore <snapshot> [--apply] [--delete-new] [--expected-tree <oid>]`
+- Syntax: `saw-my-agent restore <snapshot> [<path>...] [--apply] [--delete-new] [--expected-tree <oid>]`
 - Default: print plan (files to overwrite, create, delete) and exit 0 without changes.
 - With `--apply`: safety snapshot, then apply. Files created after the snapshot (present now, absent in the snapshot) are deleted only when `--delete-new` is passed; otherwise they are listed and kept. Files that exist on disk but are ignored by git are never overwritten (reported as skipped). Symlinks and submodule entries are skipped.
 - `--delete-new` requires the full snapshot id (not a prefix or `latest`) and `--expected-tree <oid>` equal to the current-tree id printed by the preview; otherwise usage error (exit 2). This binds deletion to the reviewed plan.
+- With paths, only those files and folders (ADR 0012). A path is relative to the current folder (or `--repo`), or absolute; no patterns. Usage error (exit 2), before anything is written, for a path outside the repository or in `.git`, one with nothing to restore, and one whose folder is now a file that was not chosen. The preview ends with the command that applies it, spelled so that bash and PowerShell read it alike; no command is printed for a name where they would not (a quote, a leading dash). `--json`: the plan has `paths` (from the top of the repository; `.` is everything) when some were given, and the report `other_changes` when paths that restore did not write differ afterwards: something else wrote them, or a restored `.gitignore` hides or shows them. `verified` then speaks for the chosen paths.
+- Skipped with a reason: a file where a folder is now, one below a file that Git ignores, and a name that differs only in case from another changed file when the disk makes them the same file.
+- Without `--delete-new`, a restore that needs a folder where a new file is kept is refused before anything is written.
 - Apply stages files outside the worktree; staging on a different filesystem from the worktree is rejected.
 - Errors: conflicts, IO errors (prints safety snapshot id). An interrupted apply is handled by `recover`.
 - Expected FS change: working tree files only; never ignored files.
 
 ### recover
 - Syntax: `saw-my-agent recover [--apply]`
-- Previews (default) or applies the rollback of an interrupted `restore --apply` from its journal. Conflicting edits are not overwritten (`Recovery conflict`).
+- Previews (default) or applies the rollback of an interrupted `restore --apply` from its journal. Conflicting edits are not overwritten (`Recovery conflict`). When a restored `.gitignore` shows something no snapshot can hold (a nested repository, a link), there is no preview: `--apply` puts back the earlier `.gitignore` first and then the rest.
 
 ### race
 - Syntax: `saw-my-agent race --prompt <text|@file> --agent <spec>... [--check <cmd>] [--setup <cmd>] [--timeout <s>] [--permission-mode <mode>]`. Planned, not yet implemented: `--keep-raw`, `--keep-worktrees`, `--fail-on-check`.

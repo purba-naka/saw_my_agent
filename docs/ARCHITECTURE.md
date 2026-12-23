@@ -93,14 +93,14 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-  a[restore SNAPSHOT] --> b[compute plan: files to overwrite/delete/create]
+  a["restore SNAPSHOT [paths]"] --> b[compute plan: files to overwrite/delete/create]
   b --> c{--apply?}
   c -- no --> d[print plan, exit 0]
   c -- yes --> e[take safety snapshot of current tree, write restore.pending journal]
   e --> f[stage outside working tree, apply file by file via cap-std root handle]
   f --> g{error?}
   g -- yes --> h[stop; doctor + recover --apply roll back to safety snapshot]
-  g -- no --> i[verify tree hash equals snapshot tree]
+  g -- no --> i[verify restored files against snapshot tree]
 ```
 
 ## 6. Event recording

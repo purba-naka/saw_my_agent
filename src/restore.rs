@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
@@ -11,10 +12,15 @@ use crate::error::{Error, Result};
 use crate::snapshot::{self, Snapshot};
 use crate::store::Repo;
 
+mod planning;
 mod recover;
+mod select;
 mod write;
 
+use planning::action_for;
+pub use planning::{plan, plan_paths};
 pub use recover::recover;
+pub use select::repo_paths;
 use write::{delete_file, write_file};
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -44,6 +50,10 @@ pub struct Plan {
     pub snapshot: String,
     pub target_tree: String,
     pub current_tree: String,
+    /// Files and folders to restore, from the top of the repository; empty
+    /// for all of them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
     pub actions: Vec<Action>,
 }
 
@@ -54,8 +64,13 @@ pub struct Report {
     pub deleted: usize,
     pub kept_new_files: Vec<String>,
     pub skipped: Vec<String>,
-    /// True when the working tree now equals the snapshot exactly.
+    /// True when the working tree, or the chosen part of it, now equals the
+    /// snapshot exactly.
     pub verified: bool,
+    /// Paths that differ from before though restore did not write them:
+    /// something else did, or a restored `.gitignore` hides or shows them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub other_changes: Vec<String>,
 }
 
 /// Opens the repository root as a capability-safe directory handle. Every
@@ -72,75 +87,13 @@ fn open_root(repo: &Repo) -> Result<Dir> {
         .map_err(|e| Error::io("opening repository root", e))
 }
 
-/// Computes what restoring `target` would do. Touches nothing.
-pub fn plan(repo: &Repo, target: &Snapshot) -> Result<Plan> {
-    let current_tree = snapshot::capture_tree(repo)?;
-    let changes = diff::diff_trees(repo.git(), &current_tree, &target.tree)?;
-    let dir = open_root(repo)?;
-    let mut actions = Vec::with_capacity(changes.len());
-    for ch in &changes {
-        validate_path(&ch.path)?;
-        if snapshot::sensitive(&ch.path) {
-            return Err(Error::UnsafePath(ch.path.clone()));
-        }
-        actions.push(action_for(&dir, ch)?);
-    }
-    Ok(Plan {
-        snapshot: target.id.clone(),
-        target_tree: target.tree.clone(),
-        current_tree,
-        actions,
-    })
-}
-
-/// Whether anything (file, dir, link) occupies `rel`. Only NotFound means
-/// absent; other errors (e.g. access denied) must not be read as "free to create".
-fn occupied(dir: &Dir, rel: &str) -> Result<bool> {
-    match dir.symlink_metadata(rel) {
-        Ok(_) => Ok(true),
-        // A file where a parent directory should be (restore deletes it before
-        // creating the child) also means the target itself does not exist.
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) =>
-        {
-            Ok(false)
-        }
-        Err(e) => Err(Error::io("checking restore target", e)),
-    }
-}
-
-fn action_for(dir: &Dir, ch: &Change) -> Result<Action> {
-    let path = ch.path.clone();
-    let special = matches!(ch.new_mode.as_str(), "120000" | "160000");
-    Ok(match ch.status {
-        Status::Deleted => Action::Delete { path },
-        _ if special => Action::Skip {
-            path,
-            reason: "symlink or submodule entries are not restored".into(),
-        },
-        Status::Added => {
-            if occupied(dir, &ch.path)? {
-                Action::Skip {
-                    path,
-                    reason: "exists on disk but is ignored by git; not overwritten".into(),
-                }
-            } else {
-                Action::Create {
-                    path,
-                    mode: ch.new_mode.clone(),
-                    oid: ch.new_oid.clone(),
-                }
-            }
-        }
-        Status::Modified | Status::TypeChanged => Action::Overwrite {
-            path,
-            mode: ch.new_mode.clone(),
-            oid: ch.new_oid.clone(),
-        },
-    })
+/// Whether an error says that nothing is at a path. A file where a parent
+/// folder should be also means that; an access error does not.
+pub(crate) fn is_absent(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
 }
 
 /// Applies a plan. Always takes a safety snapshot first. Files that were
@@ -153,14 +106,26 @@ pub fn apply(repo: &Repo, plan: &Plan, delete_new: bool) -> Result<Report> {
         ));
     }
     let target = snapshot::resolve(repo, &plan.snapshot)?;
-    if self::plan(repo, &target)? != *plan {
+    if plan_paths(repo, &target, &plan.paths)? != *plan {
         return Err(Error::Operational(
             "Restore plan changed; preview again".into(),
         ));
     }
     let changes = diff::diff_trees(repo.git(), &plan.current_tree, &plan.target_tree)?;
+    // The journal names a file by its place among all changes, also when only
+    // some are restored: `recover` works out the same list.
+    let chosen: Vec<(usize, &Change)> = select::chosen(&changes, &plan.paths).collect();
+    if !delete_new {
+        select::check_kept(&chosen)?;
+    }
     let dir = open_root(repo)?;
-    preflight(repo, &dir, plan, &changes, delete_new)?;
+    let written_by = |action: &Action, ch: &Change| {
+        !matches!(action, Action::Skip { .. }) && (delete_new || ch.status != Status::Deleted)
+    };
+    let pairs = plan.actions.iter().zip(&chosen);
+    let touched = pairs.filter(|(action, (_, ch))| written_by(action, ch));
+    let touched: Vec<&Change> = touched.map(|(_, (_, ch))| *ch).collect();
+    preflight(repo, &dir, touched.iter().copied())?;
     let pending = repo.saw_dir().join("restore.pending");
     let mut marker = tempfile::NamedTempFile::new_in(repo.saw_dir()).map_err(journal_error)?;
     let header = Header {
@@ -180,9 +145,8 @@ pub fn apply(repo: &Repo, plan: &Plan, delete_new: bool) -> Result<Report> {
     let mut kept = Vec::new();
     let mut skipped = Vec::new();
 
-    for (index, (action, ch)) in plan.actions.iter().zip(&changes).enumerate() {
-        let mutate =
-            !matches!(action, Action::Skip { .. }) && (delete_new || ch.status != Status::Deleted);
+    for (action, &(index, ch)) in plan.actions.iter().zip(&chosen) {
+        let mutate = written_by(action, ch);
         if mutate {
             record(&mut journal, &Step { index, done: false })?;
         }
@@ -207,25 +171,52 @@ pub fn apply(repo: &Repo, plan: &Plan, delete_new: bool) -> Result<Report> {
         }
     }
 
-    let now = snapshot::capture_tree(repo)?;
-    let remaining = diff::diff_trees(repo.git(), &now, &plan.target_tree)?;
-    if remaining
-        .iter()
-        .any(|ch| !kept.contains(&ch.path) && !skipped.contains(&ch.path))
-    {
-        return Err(Error::Operational(
-            "Restore verification failed; run doctor".into(),
-        ));
+    for ch in &touched {
+        if !holds(repo, &dir, &ch.path, &ch.new_mode, &ch.new_oid)? {
+            return Err(Error::Operational(
+                "Restore verification failed; run doctor".into(),
+            ));
+        }
     }
     drop(journal);
     fs::remove_file(pending).map_err(|e| Error::io("clearing restore marker", e))?;
+
+    // What was asked for is done and checked. The rest only informs, so it
+    // cannot fail the restore: a restored `.gitignore` may show a nested
+    // repository, of which no snapshot can be taken.
+    let now = snapshot::capture_tree(repo).and_then(|now| {
+        let seen = diff::diff_trees(repo.git(), &plan.current_tree, &now)?;
+        Ok((now, seen))
+    });
+    let (now, seen) = match now {
+        Ok((now, seen)) => (Some(now), seen),
+        Err(e) => {
+            eprintln!("Warning: restored, but the working tree cannot be compared afterwards: {e}");
+            (None, Vec::new())
+        }
+    };
+    let touched: HashSet<&str> = touched.iter().map(|ch| ch.path.as_str()).collect();
+    let others = seen.into_iter().map(|ch| ch.path);
+    let other_changes: Vec<String> = others.filter(|p| !touched.contains(p.as_str())).collect();
+    // What could not be looked at is not verified.
+    let compared = now.is_some();
+    let verified = if plan.paths.is_empty() {
+        now.is_some_and(|now| now == plan.target_tree)
+    } else {
+        let mut others = other_changes.iter();
+        compared
+            && kept.is_empty()
+            && skipped.is_empty()
+            && !others.any(|path| select::is_chosen(&plan.paths, path))
+    };
     Ok(Report {
         safety_snapshot: safety.id,
         written,
         deleted,
         kept_new_files: kept,
         skipped,
-        verified: now == plan.target_tree,
+        verified,
+        other_changes,
     })
 }
 
@@ -242,7 +233,7 @@ fn check_staging(repo: &Repo, rel: &str) -> Result<()> {
                     same = meta.dev() == staging;
                     break;
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) if is_absent(&e) => continue,
                 Err(e) => return Err(journal_error(e)),
             }
         }
@@ -265,17 +256,8 @@ fn check_staging(repo: &Repo, rel: &str) -> Result<()> {
     Ok(())
 }
 
-fn preflight(
-    repo: &Repo,
-    dir: &Dir,
-    plan: &Plan,
-    changes: &[Change],
-    delete_new: bool,
-) -> Result<()> {
-    for (action, ch) in plan.actions.iter().zip(changes) {
-        if matches!(action, Action::Skip { .. }) || (!delete_new && ch.status == Status::Deleted) {
-            continue;
-        }
+fn preflight<'a>(repo: &Repo, dir: &Dir, changes: impl Iterator<Item = &'a Change>) -> Result<()> {
+    for ch in changes {
         verify_source(repo, dir, ch)?;
         if ch.status != Status::Deleted {
             check_staging(repo, &ch.path)?;
@@ -286,6 +268,7 @@ fn preflight(
     }
     Ok(())
 }
+
 #[derive(serde::Deserialize, Serialize)]
 struct Header {
     version: u32,
@@ -354,7 +337,7 @@ pub(crate) fn check_path(root: &Path, rel: &str) -> Result<()> {
                     return Err(Error::UnsafePath(rel.into()));
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if is_absent(&e) => {}
             Err(e) => return Err(Error::io("checking restore path", e)),
         }
     }
@@ -364,7 +347,7 @@ fn matches_disk(repo: &Repo, dir: &Dir, path: &str, mode: &str, oid: &str) -> Re
     check_path(repo.root(), path)?;
     let meta = match dir.symlink_metadata(path) {
         Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(mode == "000000"),
+        Err(e) if is_absent(&e) => return Ok(mode == "000000"),
         Err(e) => return Err(Error::io("checking restore file", e)),
     };
     if !meta.is_file() {
@@ -383,6 +366,13 @@ fn matches_disk(repo: &Repo, dir: &Dir, path: &str, mode: &str, oid: &str) -> Re
             .run(&["hash-object", "--no-filters", "--", path])?
             .trim()
             == oid)
+}
+
+/// Like `matches_disk`, for a finished write. A deleted file may have made
+/// room for a folder.
+fn holds(repo: &Repo, dir: &Dir, path: &str, mode: &str, oid: &str) -> Result<bool> {
+    let folder = || dir.symlink_metadata(path).is_ok_and(|m| m.is_dir());
+    Ok((mode == "000000" && folder()) || matches_disk(repo, dir, path, mode, oid)?)
 }
 
 fn verify_source(repo: &Repo, dir: &Dir, ch: &Change) -> Result<()> {

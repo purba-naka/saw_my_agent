@@ -1,6 +1,6 @@
 //! `init`, `snapshot`, `log`, `show <id>`, `diff`, `recover` and `restore`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use super::output::{patch_text, print_changes, print_plan};
@@ -250,10 +250,12 @@ pub(super) fn restore(
     start: &Path,
     expected_tree: &Option<String>,
     id: &str,
+    paths: &[PathBuf],
     apply: bool,
     delete_new: bool,
 ) -> Result<i32> {
     let repo = Repo::open(start)?;
+    let chosen = restore::repo_paths(repo.root(), start, paths)?;
     let _lock = Lock::acquire(repo.saw_dir())?;
     let target = snapshot::resolve(&repo, id)?;
     if apply && delete_new && id != target.id {
@@ -262,12 +264,12 @@ pub(super) fn restore(
                 .into(),
         ));
     }
-    let plan = restore::plan(&repo, &target)?;
+    let plan = restore::plan_paths(&repo, &target, &chosen)?;
     if !apply {
         if cli.json {
             print_json(&plan, cli.json_envelope)?;
         } else {
-            print_plan(&plan, &target.id);
+            print_plan(&plan, &target.id, cli.repo.as_deref(), paths);
         }
         return Ok(0);
     }
@@ -294,8 +296,20 @@ pub(super) fn restore(
         for p in &report.skipped {
             println!("  skipped: {p}");
         }
-        if report.verified {
+        if !report.other_changes.is_empty() {
+            println!(
+                "note: changed meanwhile, or hidden or shown by .gitignore: {}",
+                report.other_changes.join(", ")
+            );
+        }
+        if report.verified && !paths.is_empty() {
+            println!(
+                "verified: the chosen paths match the snapshot; nothing else was written (ignored files and files that may hold secrets are in no snapshot)"
+            );
+        } else if report.verified {
             println!("verified: working tree matches the snapshot");
+        } else if !paths.is_empty() {
+            println!("note: some chosen paths may differ from the snapshot; see the lines above");
         } else {
             println!("note: working tree differs from the snapshot (kept or skipped files)");
         }

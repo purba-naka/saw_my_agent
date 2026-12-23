@@ -63,7 +63,7 @@ Each `events.jsonl` line is `{"v":1,"seq":n,"kind":k}` with `k` in `session_star
 | snapshot | Capture dirty, non-ignored tree as a Git commit under `refs/saw/` | Does not alter index/branches/worktree; content recoverable |
 | record | Persist minimal event kinds and metrics for an attempt | Best effort; observable behavior only; no content stored |
 | guard | snapshot, run command in place, snapshot, report | Detects changes; cannot attribute edits to agent vs user |
-| restore | Make working tree match a snapshot | Dry-run default; safety snapshot before apply; ignored files untouched; `--delete-new` needs a full snapshot id and `--expected-tree`; not atomic across files |
+| restore | Make working tree, or chosen paths, match a snapshot | Dry-run default; safety snapshot before apply; ignored files untouched; `--delete-new` needs a full snapshot id and `--expected-tree`; not atomic across files |
 | race | Run N attempts from one snapshot in isolated worktrees | Same starting files; no determinism of model output |
 | check | User-defined command run in the attempt worktree | Exit code is the verdict; flaky checks are the user's concern (can `--check-runs N` later) |
 | compare | Normalized side-by-side report | Unknown stays unknown |

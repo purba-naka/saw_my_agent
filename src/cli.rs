@@ -92,11 +92,14 @@ pub enum Command {
         a: String,
         b: Option<String>,
     },
-    /// Make the working tree match a snapshot. Dry run unless --apply.
+    /// Make the working tree, or only some files, match a snapshot. Dry run
+    /// unless --apply.
     Restore {
         #[arg(long, requires = "delete_new")]
         expected_tree: Option<String>,
         id: String,
+        /// Restore only these files and folders (default: everything).
+        paths: Vec<PathBuf>,
         /// Actually modify files (a safety snapshot is taken first).
         #[arg(long)]
         apply: bool,

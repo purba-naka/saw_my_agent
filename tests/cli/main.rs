@@ -15,3 +15,4 @@ mod hooks_maki;
 mod hooks_record;
 mod insights;
 mod race;
+mod restore_paths;

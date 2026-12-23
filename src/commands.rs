@@ -82,9 +82,10 @@ fn dispatch(cli: &Cli) -> Result<i32> {
         Command::Restore {
             expected_tree,
             id,
+            paths,
             apply,
             delete_new,
-        } => snapshots::restore(cli, &start, expected_tree, id, *apply, *delete_new),
+        } => snapshots::restore(cli, &start, expected_tree, id, paths, *apply, *delete_new),
         Command::Clean {
             older_than,
             apply,

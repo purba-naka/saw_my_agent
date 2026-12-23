@@ -57,9 +57,15 @@ fn inventory(repo: &Repo, root: &Dir) -> Result<Vec<(String, String)>> {
         }
         let meta = match root.symlink_metadata(path) {
             Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) if crate::restore::is_absent(&e) => continue,
             Err(e) => return Err(Error::io("snapshot metadata", e)),
         };
+        // A tracked file that is a folder now is gone. Submodules and nested
+        // repositories stay refused.
+        let nested = || root.symlink_metadata(format!("{path}/.git")).is_ok();
+        if meta.is_dir() && !nested() && is_tracked_file(repo, path)? {
+            continue;
+        }
         crate::restore::check_path(repo.root(), path)?;
         entries.push((path.to_owned(), file_mode(path, &meta)?.to_owned()));
     }
@@ -68,6 +74,16 @@ fn inventory(repo: &Repo, root: &Dir) -> Result<Vec<(String, String)>> {
     }
     Ok(entries)
 }
+/// Whether the index has a file at `path`, not a submodule.
+fn is_tracked_file(repo: &Repo, path: &str) -> Result<bool> {
+    let entry = format!(":(top,literal){path}");
+    let listed = repo.git().run(&["ls-files", "-s", "-z", "--", &entry])?;
+    let mut entries = listed
+        .split_terminator('\0')
+        .filter_map(|e| e.split_once('\t'));
+    Ok(entries.any(|(info, name)| name == path && info.starts_with("100")))
+}
+
 pub(crate) fn tree_from_index(repo: &Repo, base: Option<&str>, records: &str) -> Result<String> {
     repo.ensure_saw_dir()?;
     let dir = tempfile::Builder::new()
